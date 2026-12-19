@@ -24,7 +24,9 @@ for _s in (sys.stdin, sys.stdout):
         pass
 
 WORKER = os.environ.get("SB_RECALL_WORKER") or sb_config.worker_base_url()
-MAX_ITEMS = int(os.environ.get("SB_RECALL_MAX", "5"))
+# 2026-12-19: 5→3. 실측 7일 — 열린 기록은 모두 1~2위였고 4~5위는 한 번도 열리지 않았다.
+MAX_ITEMS = int(os.environ.get("SB_RECALL_MAX", "3"))
+FETCH_SLACK = 2   # 걸러질 몫(스냅샷·대체됨·이 세션 기록)을 감안해 서버에 조금 더 요청하고 MAX_ITEMS 로 자른다
 MAX_CHARS = 700
 MIN_PROMPT = 12
 # 세션별 주입 원장. 2026-10-21: 임시 폴더는 재부팅마다 지워져 같은 세션에 같은 기록이 다시 주입됐다 → SB_HOME 아래 영속 경로.
@@ -84,7 +86,7 @@ def search(q: str, project: str):
     with ThreadPoolExecutor(max_workers=2) as ex:
         if project:
             jobs.append(ex.submit(_get, "/api/search/observations", {"query": q, "limit": "3", "project": project}))
-        jobs.append(ex.submit(_get, "/api/search/observations", {"query": q, "limit": str(MAX_ITEMS)}))
+        jobs.append(ex.submit(_get, "/api/search/observations", {"query": q, "limit": str(MAX_ITEMS + FETCH_SLACK)}))
     items, errors = [], 0
     for j in jobs:
         try:
@@ -174,7 +176,7 @@ def recalld_search(prompt: str, project: str, cwd: str = ""):
     try:
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
-            sb_recalld.recall_params(prompt[:500], project, MAX_ITEMS, cwd or None, "inject"))
+            sb_recalld.recall_params(prompt[:500], project, MAX_ITEMS + FETCH_SLACK, cwd or None, "inject"))
         with urllib.request.urlopen(url, timeout=1.5) as r:
             d = json.loads(r.read().decode("utf-8"))
     except Exception:
@@ -297,6 +299,22 @@ def enrich(items, content_session_id: str):
 BRIEF_TITLE = re.compile(os.environ.get("SB_RECALL_AUTO_TITLE") or r"daily\s*brief|데일리\s*브리핑|daily\s*브리핑", re.I)
 BRIEF_PROMPT = re.compile(os.environ.get("SB_RECALL_AUTO_PROMPT") or r"브리핑|brief|데일리|daily", re.I)
 CROSS_MIN_SHARED = 2
+# 자동 생성 스냅샷(컴팩트 직전 등)은 제목에 주제가 없어 주입해도 쓰이지 않는다 — sb recall 에는 그대로 나온다.
+SKIP_TITLE = re.compile(os.environ.get("SB_RECALL_SKIP_TITLE") or r"컴팩트 직전 스냅샷")
+
+# 세션 중간 프롬프트(2026-12-19 실측: 주입 57회 중 열람 3회, 모두 세션 첫 프롬프트 — 중간 프롬프트 42회는 0회).
+# 진행 중인 세션은 맥락이 이미 대화에 있으므로, 과거를 찾는 말이 있을 때만 관측을 주입한다.
+# signal(기본) | all(예전처럼 매번)
+MIDSESSION = os.environ.get("SB_RECALL_MIDSESSION", "signal")
+# '이어서 진행해'·'기억해줘'처럼 진행 중인 세션의 일상 발화에 흔한 말은 넣지 않는다.
+RECALL_SIGNAL = re.compile(r"저번|지난\s*번|이전에|예전에|그때|전에\s*(했|만든|정한|말한|얘기|쓰던)|기억\s*(나|안\s*나)|어디까지|"
+                           r"남은\s*(작업|일|거|것|이슈)|하던|했던|됐던|정했던|결정(했|한|된)|경위|히스토리|이력|"
+                           r"과거|원래\s*(어떻게|뭐)")
+
+
+def wants_recall_midsession(prompt: str) -> bool:
+    """세션 중간 프롬프트라도 과거 기록을 찾는 말이면 True. 붙여 넣은 글·코드·URL 속 단어는 보지 않는다."""
+    return is_history_question(prompt) or bool(RECALL_SIGNAL.search(_PASTED.sub(" ", prompt)))
 
 
 def superseded_ids():
@@ -323,6 +341,8 @@ def refine(items, prompt: str, project: str):
             continue
         if not want_brief and BRIEF_TITLE.search(it.get("title", "")):
             continue
+        if SKIP_TITLE.search(it.get("title", "")):
+            continue
         proj = it.get("project") or ""
         if project and proj and proj != project and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
             continue
@@ -330,6 +350,15 @@ def refine(items, prompt: str, project: str):
     # 같은 주제면 최신판이 먼저 — 상위 N건만 요지가 붙으므로 낡은 판이 요지를 차지하지 않게(2026-10-05)
     out.sort(key=lambda it: (bool(project) and it.get("project") == project, it.get("_d", "")), reverse=True)
     return out
+
+
+def _write_state(path: str, st: dict) -> None:
+    """세션 상태 파일 쓰기(실패해도 훅을 막지 않는다)."""
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
 
 
 def recall_log(event: dict) -> None:
@@ -489,19 +518,31 @@ def main():
 def _main_locked(raw, prompt, sid, project, state_path, corr):
     ph = prompt_hash(prompt)
     seen_wiki = set()
+    st = {}
     try:
-        st = json.load(open(state_path, encoding="utf-8")); seen = set(st.get("ids", []))
+        with open(state_path, encoding="utf-8") as fh:
+            st = json.load(fh)
+        seen = set(st.get("ids", []))
         last = st.get("last_prompt_sha") or (prompt_hash(st["last_prompt"]) if st.get("last_prompt") else "")
         seen_wiki = set(st.get("wiki", []))
     except Exception:
-        seen, last = set(), ""
+        st, seen, last = {}, set(), ""
     if ph == last:      # identical re-submission → nothing new to add
         emit(corr)
         return
+    # 이 세션에서 앞서 판정한 프롬프트 수. 셈이 없는 옛 상태 파일은 이미 진행 중인 세션으로 본다.
+    prior = st.get("n", 1) if st else 0
+    if not isinstance(prior, int):
+        prior = 1
+    # 셈만 먼저 올린다. last_prompt_sha 는 회수가 끝난 뒤(맨 끝)에만 남긴다 — 실패한 프롬프트를 다시 보냈을 때 막히지 않게.
+    _write_state(state_path, {**st, "n": prior + 1, "updated": time.time()})
+    midsession_skip = prior > 0 and MIDSESSION != "all" and not wants_recall_midsession(prompt)
     t0 = time.time()
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
-    if BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
+    if midsession_skip:
+        items = []
+    elif BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
         items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
         gated = bool(items)
     if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
@@ -512,6 +553,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,
                         "ms": int((time.time() - t0) * 1000)})
             sys.stderr.write(f"sb-recall: recall unavailable ({type(exc).__name__})\n")
+            _write_state(state_path, {**st, "n": prior, "updated": time.time()})   # 회수 못 한 프롬프트는 세지 않는다(첫 프롬프트 보존)
             emit("\n\n".join(x for x in (corr, FAIL_NOTICE) if x))
             return
     items = refine(enrich(items, sid), prompt, project)
@@ -527,10 +569,15 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
             continue
         per_group[g] = per_group.get(g, 0) + 1
         wiki.append(w)
-    recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
-                "hint": bool(hint), "gated": gated, "wiki": [w["page"] for w in wiki],
-                "ms": int((time.time() - t0) * 1000)})
+    if midsession_skip:   # 관측 검색을 하지 않았다 — 주입·빈 결과 집계에 넣지 않게 ids 없이 남긴다
+        recall_log({"sid": hashlib_sid(sid), "project": project, "skip": "midsession", "hint": bool(hint),
+                    "wiki": [w["page"] for w in wiki], "ms": int((time.time() - t0) * 1000)})
+    else:
+        recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
+                    "hint": bool(hint), "gated": gated, "wiki": [w["page"] for w in wiki],
+                    "ms": int((time.time() - t0) * 1000)})
     if not fresh and not hint and not wiki:
+        _write_state(state_path, {**st, "n": prior + 1, "last_prompt_sha": ph, "updated": time.time()})
         emit(corr)
         return
     lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}"
@@ -541,9 +588,12 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     body = "\n".join(lines)
     while len(body) > MAX_CHARS + BODY_CHARS * BODIES and len(lines) > 1:
         lines.pop(); body = "\n".join(lines)
+    shown = [it["id"] for it in fresh[:len(lines)]]
     ctx = ("[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록"
            + ("(상위 %d건은 요지 포함)" % len(bodies) if bodies else "(제목만)")
-           + ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n" + body) if fresh else ""
+           + ". 답에 과거 결정·수치·경위가 들어가면 먼저 본문을 읽는다: `sb get %s`"
+           % " ".join(str(i) for i in shown)
+           + " (또는 get_observations([ID])). 관련 없으면 무시한다.\n" + body) if fresh else ""
     canon = [w for w in wiki if (w.get("group") or WIKI_GROUP) == WIKI_GROUP]
     if canon:
         ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·위키] 관련 있을 수 있는 LLM Wiki 정본 페이지(제목만). "
@@ -562,7 +612,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     try:
         with open(state_path, "w", encoding="utf-8") as fh:
             json.dump({"ids": sorted(seen | {it["id"] for it in fresh}), "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
-                       "last_prompt_sha": ph, "updated": time.time()}, fh)
+                       "last_prompt_sha": ph, "n": prior + 1, "updated": time.time()}, fh)
     except Exception:
         pass
     # recall_gate 의 Stop 게이트 기준 시각 — 기간·이력 질문에만 건다(회수 목록만 붙은 프롬프트는 제외: 매 답변 되돌림 방지)

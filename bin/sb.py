@@ -5,6 +5,7 @@
   sb search --mode current|next|rules|history [--scope S]    확정 사실·미결·규칙(L1~L3)
   sb recall '<질의>' [--global] [--json] [--no-wiki]         빠른 회수(상주 서버, ~0.3초) + 관련도 판정 (+ 위키 볼트)
   sb timeline --since YYYY-MM-DD [--until D] [--days N] [--global]  기간별 과거 작업(세션 날짜 기준)
+  sb get <ID> [<ID> ...] [--json]                             관측 본문 읽기([세컨브레인 회수] 의 ID)
   sb state propose|verify|accept|head|history ...             상태층(사실 채택)
   sb save --title T --text X [--project P]                    기억 1건 저장(claude-mem 관측)
   sb loops add|list|close|snooze|drop|reopen|set-action ...   미결
@@ -30,7 +31,7 @@ ROUTES = {
     'search': 'sb_search.py', 'state': 'sb_state.py', 'loops': 'loops.py',
     'nightly': 'nightly.py', 'consolidate': 'consolidate.py', 'audit': 'sb_audit.py',
     'automemory': 'sync_automemory.py', 'timeline': 'sb_timeline.py', 'relabel': 'sb_relabel.py', 'pii-sweep': 'sb_pii_sweep.py',
-    'health': 'sb_health.py', 'filter': 'sb_filter.py', 'wiki': 'sb_wiki.py', 'onto': 'sb_onto.py',
+    'health': 'sb_health.py', 'get': 'sb_get.py', 'filter': 'sb_filter.py', 'wiki': 'sb_wiki.py', 'onto': 'sb_onto.py',
 }
 
 

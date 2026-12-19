@@ -383,7 +383,7 @@ def check_wiki():
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
-    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0}
+    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0, 'midsession_skips': 0}
 
     def rows(name):
         try:
@@ -399,6 +399,9 @@ def recall_usage(days: int = 7) -> Dict[str, Any]:
             return
 
     for ev in rows('recall.jsonl'):
+        if ev.get('skip'):   # 세션 중간 프롬프트라 관측 검색을 건너뛴 기록 — 주입 시도가 아니다
+            out['midsession_skips'] += 1
+            continue
         out['injections'] += 1
         out['empty'] += 0 if ev.get('ids') else 1
         out['history_hints'] += 1 if ev.get('hint') else 0
