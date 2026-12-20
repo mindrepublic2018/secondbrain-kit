@@ -73,13 +73,19 @@ def db_path():
     return str(Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).resolve())
 
 
+def autostart_allowed():
+    """자동으로 띄워도 되는 환경인가 — 끈 경우와 DB·색인 경로를 바꾼 환경(테스트·임시 실행)은 아니다."""
+    return not (os.environ.get('SB_RECALLD_AUTOSTART', '1') == '0' or os.environ.get('SB_CLAUDE_MEM_DB')
+                or os.environ.get('SB_KO_INDEX'))
+
+
 def ensure_running(port=None):
     """떠 있으면 True. 아니면 분리된 백그라운드 프로세스로 띄우고 False(이번 호출은 기다리지 않는다).
     DB·색인 경로를 환경변수로 바꾼 환경(테스트·임시 실행)에서는 자동으로 띄우지 않는다 —
     임시 DB 를 보는 서버가 공용 포트를 차지하는 사고를 막는다."""
     if is_up(port):
         return True
-    if os.environ.get('SB_RECALLD_AUTOSTART', '1') == '0' or os.environ.get('SB_CLAUDE_MEM_DB') or os.environ.get('SB_KO_INDEX'):
+    if not autostart_allowed():
         return False
     python = sys.executable
     if os.name == 'nt':   # 콘솔 창 없이

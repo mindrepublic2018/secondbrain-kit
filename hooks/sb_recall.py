@@ -10,7 +10,7 @@ Design (2026-09-09, owner decision "알아서 가져다 쓰되 낭비는 말 것
 Fail-open: any error → no output, exit 0. Never blocks the prompt.
 Opt-out: SB_RECALL=0 in the environment (used by nightly/automation callers).
 """
-import json, os, re, sys, tempfile, time, urllib.parse, urllib.request
+import json, os, re, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
@@ -29,6 +29,14 @@ MAX_ITEMS = int(os.environ.get("SB_RECALL_MAX", "3"))
 FETCH_SLACK = 2   # 걸러질 몫(스냅샷·대체됨·이 세션 기록)을 감안해 서버에 조금 더 요청하고 MAX_ITEMS 로 자른다
 MAX_CHARS = 700
 MIN_PROMPT = 12
+# 회수 서버(recalld)가 꺼져 있거나 막 뜨는 중이면 이만큼(초) 기다렸다 다시 묻는다. 서버는 6시간 쉬면 스스로 내려가고,
+# 다시 뜨는 데 7초 안팎(형태소·벡터 적재) 걸린다. 2026-12-20 실측: 실패 12건 중 9건이 이 틈(바로 워커로 내려가 3초 만에 실패) —
+# 그중 세션 첫 프롬프트(열람이 실제로 일어나는 자리)가 여럿이었다. 훅 제한 15초 안에서: 대기 + 워커 폴백 3초 + 위키·본문.
+# 2026-12-20 끝단 실측: 꺼진 상태에서 첫 프롬프트 회수까지(위키·본문 포함) 9.6초 → 대기 상한 10초.
+RECALLD_WAIT = float(os.environ.get("SB_RECALLD_WAIT", "10"))
+WORKER_FALLBACK_MIN = 3.5   # 워커 폴백(요청 제한 3초)에 남겨 둘 시간
+SEARCH_BUDGET = 12.5        # 이 시각이 지나면 워커 폴백을 건너뛰고 실패로 알린다(훅 제한 15초 안에 위키·본문까지)
+LATE_EXTRAS = 9.0           # 대기로 이만큼 넘게 썼으면 위키·요지 본문은 건너뛴다(제목 목록만) — 훅 제한 여유
 # 세션별 주입 원장. 2026-10-21: 임시 폴더는 재부팅마다 지워져 같은 세션에 같은 기록이 다시 주입됐다 → SB_HOME 아래 영속 경로.
 STATE_DIR = os.environ.get("SB_RECALL_STATE_DIR") or sb_config.sb_path("index", "sb-recall-state")
 STATE_TTL_DAYS = 30
@@ -170,22 +178,69 @@ def _bodies(ids):
 BACKEND = os.environ.get("SB_RECALL_BACKEND", "recalld")
 
 
-def recalld_search(prompt: str, project: str, cwd: str = ""):
-    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백).
+WAIT_FAIL_MARK = "recalld-wait-failed"   # STATE_DIR 안. 이 시각 뒤 WAIT_FAIL_TTL 초 동안은 짧게만 기다린다
+WAIT_FAIL_TTL = 600
+
+
+def _recent_wait_failure() -> bool:
+    try:
+        return time.time() - os.path.getmtime(os.path.join(STATE_DIR, WAIT_FAIL_MARK)) < WAIT_FAIL_TTL
+    except OSError:
+        return False
+
+
+def _mark_wait_failure() -> None:
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, WAIT_FAIL_MARK), "w", encoding="utf-8") as fh:
+            fh.write(str(time.time()))
+    except OSError:
+        pass
+
+
+def _clear_wait_failure() -> None:
+    try:
+        os.remove(os.path.join(STATE_DIR, WAIT_FAIL_MARK))   # 이 훅이 만든 표시 파일만 지운다
+    except OSError:
+        pass
+
+
+def recalld_search(prompt: str, project: str, cwd: str = "", wait: float = None):
+    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버를 끝내 못 쓰면 None(호출부가 워커로 폴백).
+    서버가 꺼져 있으면 띄우고, 뜨는 중이면(포트는 잡혔지만 적재 중) wait 초까지 기다려 다시 묻는다.
     상태층 조건 필터(sb_filter)는 서버가 적용한다 — scope 와 조회 범위만 넘긴다."""
     try:
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
             sb_recalld.recall_params(prompt[:500], project, MAX_ITEMS + FETCH_SLACK, cwd or None, "inject"))
-        with urllib.request.urlopen(url, timeout=1.5) as r:
-            d = json.loads(r.read().decode("utf-8"))
     except Exception:
-        try:
-            import sb_recalld
-            sb_recalld.ensure_running()
-        except Exception:
-            pass
         return None
+    if wait is None:
+        # 자동 기동이 꺼졌거나, 직전에 기다려도 못 뜬 서버(고장)면 길게 기다리지 않는다 — 매 프롬프트가 늦어지지 않게.
+        wait = RECALLD_WAIT if sb_recalld.autostart_allowed() and not _recent_wait_failure() else 1.5
+    end = time.time() + max(0.0, wait)
+    started = False
+    d = None
+    while d is None:
+        remain = end - time.time()
+        if remain <= 0:
+            if wait > 1.5:
+                _mark_wait_failure()
+            return None
+        try:
+            with urllib.request.urlopen(url, timeout=remain) as r:
+                d = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError:   # 서버가 떠서 오류로 답했다(500 등) — 기다려도 같다. 바로 워커로.
+            return None
+        except Exception:
+            if not started:   # 꺼져 있으면 띄운다(떠 있으면 확인만). 적재 중이라 늦은 경우도 여기로 온다.
+                started = True
+                try:
+                    sb_recalld.ensure_running()
+                except Exception:
+                    pass
+            time.sleep(min(0.3, max(0.0, end - time.time())))
+    _clear_wait_failure()
     if d.get("db") and d["db"] != sb_recalld.db_path():   # 다른 DB 를 보는 서버(테스트 등) — 쓰지 않는다
         return None
     if not (d.get("gate") or {}).get("pass"):
@@ -545,8 +600,10 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     elif BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
         items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
         gated = bool(items)
-    if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
+    if items is None:          # 서버를 끝내 못 썼으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
         try:
+            if time.time() - t0 > SEARCH_BUDGET - WORKER_FALLBACK_MIN:   # 기다리느라 예산을 다 썼다 — 훅 제한을 넘기지 않게
+                raise TimeoutError("recall budget spent")
             items = search(prompt, project)
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
@@ -563,7 +620,8 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
     # 구역(위키·노트·헤르메스 …)마다 WIKI_MAX 건까지 — 큰 구역이 정본 위키 자리를 차지하지 않게 따로 센다.
     wiki, per_group = [], {}
-    for w in (wiki_search(prompt) if BACKEND == "recalld" else []):
+    late = time.time() - t0 > LATE_EXTRAS
+    for w in (wiki_search(prompt) if BACKEND == "recalld" and not late else []):
         g = w.get("group") or WIKI_GROUP
         if w.get("page") in seen_wiki or per_group.get(g, 0) >= WIKI_MAX:
             continue
@@ -582,7 +640,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
         return
     lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}"
              + (f" ⚑{it['note'][:80]}" if it.get("note") else "") for it in fresh]
-    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
+    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 and not late else {}
     if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
         lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
     body = "\n".join(lines)
