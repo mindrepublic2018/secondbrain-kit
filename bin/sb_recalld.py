@@ -44,6 +44,11 @@ SYNC_EVERY = float(os.environ.get('SB_RECALLD_SYNC_EVERY', '20'))
 FRESH_MINUTES = 20         # 이보다 새 실시간 관찰은 회상 대상에서 뺀다(훅의 enrich 와 같은 기준)
 GATE_MATCHED, GATE_MATCHED_LOW, GATE_COVERAGE = 3, 2, 0.6
 RARE_DF = 0.10             # 이 비율 미만의 기록에만 나오는 단어를 '드문 단어'로 본다
+# 자동 주입(purpose=inject)은 기록마다 따로 거른다: 질문의 드문 단어가 그 기록 본문에 이만큼 이상 있어야 넣는다.
+# 1위 문서로 한 번 판정하고 나머지는 벡터 순서대로 넣던 방식은 비껴간 기록이 섞였다.
+# 2026-12-21 재생(과거 주입 389회·1111건, 실제 열람 35건): 3 이상 → 넣는 건수 426(−62%), 열람 27/35 유지,
+# 넣은 것 중 열람 3.2%→6.3%. 4 이상은 9.8%지만 열람 24/35 로 쓸모 있는 기록을 더 잃는다. 0 이면 끈다.
+INJECT_RARE_MIN = int(os.environ.get('SB_RECALL_INJECT_RARE', '3'))
 # 작업 지시·진행 질문에 흔한 일반 명사 — 판정에서 세지 않는다("원인 파악해서 수정해", "남은 이슈 개선해줘").
 # DOE 재검증: 관련 유지 0.99·모호 0.96 그대로, 진행·지시 질문 주입 4/12 → 0/12, 무관 주입 0.33 → 0.27.
 TASK_WORDS = frozenset('원인 파악 수정 확인 정리 진행 작업 문제 이슈 개선 상태 결과 내용 부분 방법 지금 다음 단계 남 뭐 '
@@ -357,6 +362,9 @@ class Engine:
                     if self.n_docs >= 50 else matched)   # 기록이 적으면 빈도 비율이 무의미
             cov = matched / len(counted)
         gate = gate_pass(matched, cov, rare)
+        if purpose == 'inject' and INJECT_RARE_MIN > 0 and rows:
+            hits = self._rare_hits([r[0] for r in rows], counted, {r[0]: r[3] for r in lexical})
+            rows = [r for r in rows if hits.get(r[0], 0) >= INJECT_RARE_MIN]
         items = []
         for oid, score, proj, _body in rows:
             m = meta.get(oid, {})
@@ -367,6 +375,21 @@ class Engine:
             items.append(item)
         return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks,
                 'filter': fmeta}
+
+    def _rare_hits(self, ids, counted, bodies):
+        """기록마다 질문의 드문 주제 단어가 본문에 몇 개 있는가. 벡터로만 올라온 기록은 색인에서 본문을 읽는다."""
+        missing = [i for i in ids if not bodies.get(i)]
+        if missing:
+            with closing(self.ko.open_index(create=False)) as conn:
+                q = 'SELECT obs_id, body FROM ko_fts WHERE obs_id IN (%s)' % ','.join('?' * len(missing))
+                bodies = {**bodies, **{r[0]: r[1] for r in conn.execute(q, missing)}}
+        small = self.n_docs < 50   # 기록이 적으면 빈도 비율이 무의미 — 겹친 단어를 모두 드문 단어로 본다
+        rare = [t for t in counted if small or self.df.get(t, 0) / self.n_docs < RARE_DF]
+        out = {}
+        for i in ids:
+            body = set((bodies.get(i) or '').lower().split())
+            out[i] = sum(1 for t in rare if t in body)
+        return out
 
     def _hybrid(self, query, lexical):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지)."""
