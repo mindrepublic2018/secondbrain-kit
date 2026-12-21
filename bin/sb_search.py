@@ -663,10 +663,11 @@ def main(argv: List[str] = None) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     else:
-        print('순위  점수     출처          프로젝트  날짜        제목')
+        # 기록 번호를 같이 낸다 — 번호가 없으면 찾은 기록의 본문을 열 수 없다(2026-12-21 실측: 30일간 일반 검색 88회가 번호 없는 결과).
+        print('순위  점수     ID       출처          프로젝트  날짜        제목   (본문: sb get <ID…>)')
         for rank, item in enumerate(result['results'], 1):
             note = (item.get('filter') or {}).get('note')
-            fields = [','.join(item['sources']), item['project'], str(item['created_at'] or '')[:10],
+            fields = ['#%s' % item['obs_id'], ','.join(item['sources']), item['project'], str(item['created_at'] or '')[:10],
                       (item['title'] or '') + (' ⚑' + note if note else '')]
             print(f"{rank:>4}  {item['score']:.3f}  " + '  '.join(' '.join(str(field).split()) for field in fields))
         if result['meta']['vector_error'] and not args.no_vector:
