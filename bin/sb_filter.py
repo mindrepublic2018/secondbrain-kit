@@ -103,6 +103,49 @@ def policy_path() -> Path:
     return Path(os.environ.get('SB_RECALL_POLICY') or sb_config.sb_path('config', 'recall_policy.json')).expanduser()
 
 
+def groups_path() -> Path:
+    return Path(os.environ.get('SB_PROJECT_GROUPS') or sb_config.sb_path('config', 'project_groups.json')).expanduser()
+
+
+_groups_cache: Dict[str, Any] = {'key': None, 'groups': []}
+
+
+def _groups() -> List[List[str]]:
+    """config/project_groups.json 의 {"groups": [["a","b"], …]} — 한 몸처럼 쓰는 형제 프로젝트(claude-mem project 이름) 묶음.
+    파일이 바뀌면 다시 읽는다(데몬 재시작 불필요). 없거나 깨졌으면 묶음 없음."""
+    path = groups_path()
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _groups_cache['key'] != key:
+        groups: List[List[str]] = []
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            raw = data.get('groups') if isinstance(data, dict) else None
+            for g in raw if isinstance(raw, list) else []:
+                if isinstance(g, list) and len(g) >= 2 and all(isinstance(x, str) and x.strip() for x in g):
+                    groups.append([x.strip() for x in g])
+        except (OSError, ValueError):
+            groups = []
+        _groups_cache.update(key=key, groups=groups)
+    return _groups_cache['groups']
+
+
+def siblings(project: Optional[str]) -> List[str]:
+    """이 project 와 같은 묶음의 project 이름들(자기 자신이 맨 앞). 묶음이 없으면 자기만, 이름이 비면 빈 목록.
+    2026-12-21 실측: 에이전트가 연 기록의 37%가 다른 프로젝트 것(ERP 두 개, 허브·키트)인데 범위 밖으로 밀렸다."""
+    if not project:
+        return []
+    out = [project]
+    for g in _groups():
+        if any(_norm(x) == _norm(project) for x in g):
+            out += [x for x in g if x not in out]
+    return out
+
+
 def log_path() -> Path:
     return Path(os.environ.get('SB_FILTER_LOG') or sb_config.sb_path('logs', 'sb-filter.jsonl')).expanduser()
 
@@ -262,8 +305,8 @@ def _judge(obs_id: int, m: Dict[str, Any], ctx: Ctx, index: Index, policy: Dict[
     project = m.get('project') or ''
     scopes = index.scopes_of(project) if index.ok else None
     in_scope = None if (not scope_norm or scopes is None) else (scope_norm in scopes)
-    if ctx.project and project and _norm(project) == _norm(ctx.project):
-        in_scope = True                          # 호출자와 같은 project 는 대응표와 무관하게 안쪽이다
+    if ctx.project and project and _norm(project) in {_norm(p) for p in siblings(ctx.project)}:
+        in_scope = True                          # 호출자와 같은 project(와 그 형제 묶음)는 대응표와 무관하게 안쪽이다
     # C6 scope 정책
     if policy:
         if project and project in (policy.get('exclude_projects') or []):
@@ -643,7 +686,7 @@ def stats() -> Dict[str, Any]:
             'policy_exists': policy_path().exists()}
 
 
-def explain(obs_id: int, scope_id: Optional[str]) -> Dict[str, Any]:
+def explain(obs_id: int, scope_id: Optional[str], project: Optional[str] = None) -> Dict[str, Any]:
     index = load_index()
     m: Dict[str, Any] = {}
     if claude_mem_db().exists():
@@ -666,7 +709,7 @@ def explain(obs_id: int, scope_id: Optional[str]) -> Dict[str, Any]:
     os.environ['SB_FILTER'] = 'on'          # '켰다면 어떻게 되는가'를 보여 준다
     try:
         for purpose in ('inject', 'recall', 'search'):
-            r = apply([obs_id], {obs_id: m}, Ctx(purpose=purpose, scope_id=scope_id, allowed_scopes=allowed_scopes_env()))
+            r = apply([obs_id], {obs_id: m}, Ctx(purpose=purpose, scope_id=scope_id, project=project, allowed_scopes=allowed_scopes_env()))
             out['by_purpose'][purpose] = ({'verdict': 'drop', 'reason': r.dropped[0][1]} if r.dropped
                                           else r.notes.get(obs_id) or {'verdict': 'pass'})
     finally:
@@ -696,7 +739,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ns.cmd == 'build':
         out = build(full=ns.full, derive=not ns.no_derive)
     elif ns.cmd == 'explain':
-        out = explain(ns.obs_id, ns.scope or sb_scope.resolve_scope_id(os.getcwd())[0])
+        # --scope 를 주지 않으면 회수·주입과 같은 조건(현재 폴더의 project 와 그 형제 묶음)으로 판정한다
+        out = explain(ns.obs_id, ns.scope or sb_scope.resolve_scope_id(os.getcwd())[0],
+                      None if ns.scope else os.path.basename(os.path.normpath(os.getcwd())))
     elif ns.cmd == 'mode':
         out = set_mode(ns.value) if ns.value else {'status': 'ok', 'mode': mode(), 'config': str(mode_path()),
                                                   'env': os.environ.get('SB_FILTER')}

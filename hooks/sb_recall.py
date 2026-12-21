@@ -386,10 +386,22 @@ def _tokens(s: str):
     return {t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}|[가-힣]{2,}", s or "")}
 
 
+def project_family(project: str) -> set:
+    """이 project 와 형제 묶음(config/project_groups.json) — 같은 프로젝트로 다룬다. 정본은 bin/sb_filter.siblings."""
+    if not project:
+        return set()
+    try:
+        import sb_filter
+        return set(sb_filter.siblings(project)) or {project}
+    except Exception:
+        return {project}
+
+
 def refine(items, prompt: str, project: str):
     drop = superseded_ids()
     want_brief = bool(BRIEF_PROMPT.search(prompt))
     ptoks = _tokens(prompt)
+    own = project_family(project)
     out = []
     for it in items:
         if it["id"] in drop:
@@ -399,11 +411,11 @@ def refine(items, prompt: str, project: str):
         if SKIP_TITLE.search(it.get("title", "")):
             continue
         proj = it.get("project") or ""
-        if project and proj and proj != project and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
+        if project and proj and proj not in own and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
             continue
         out.append(it)
     # 같은 주제면 최신판이 먼저 — 상위 N건만 요지가 붙으므로 낡은 판이 요지를 차지하지 않게(2026-10-05)
-    out.sort(key=lambda it: (bool(project) and it.get("project") == project, it.get("_d", "")), reverse=True)
+    out.sort(key=lambda it: (it.get("project") in own, it.get("_d", "")), reverse=True)
     return out
 
 

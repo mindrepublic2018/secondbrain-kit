@@ -301,9 +301,10 @@ class Engine:
     def _search(self, conn, match, project, limit):
         sql = 'SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?'
         params = [match]
-        if project:
-            sql += ' AND project = ?'
-            params.append(project)
+        if project:   # 형제 묶음(config/project_groups.json)이 있으면 같이 찾는다
+            names = sb_filter.siblings(project)
+            sql += ' AND project IN (%s)' % ','.join('?' * len(names))
+            params += names
         sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
         return conn.execute(sql, [*params, limit]).fetchall()
 
@@ -606,8 +607,8 @@ def query(text, project, limit, as_json, port=None, wiki=True):
           % (project or 'ALL', g['matched'], g['coverage'] * 100, '관련 있음' if g['pass'] else '약함(표현을 바꿔 다시)'))
     # 보여주는 순서: 현재 프로젝트 먼저, 그 안에서 최신판 먼저 — 낡은 판이 맨 위에 오던 문제(2026-10-05).
     # 관련도 판정은 서버가 점수 1위로 이미 끝냈다.
-    items = sorted(d['items'], key=lambda it: (bool(project) and it.get('project') == project, it.get('date') or ''),
-                   reverse=True)
+    own = set(sb_filter.siblings(project))
+    items = sorted(d['items'], key=lambda it: (it.get('project') in own, it.get('date') or ''), reverse=True)
     for it in items:
         note = (it.get('filter') or {}).get('note')
         print('- #%d %s %s · %s%s' % (it['id'], it['date'], it['project'], it['title'][:110], ' ⚑' + note if note else ''))
