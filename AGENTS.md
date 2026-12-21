@@ -65,7 +65,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 증상 | 확인 | 조치 |
 |---|---|---|
 | 세션 기록이 안 쌓임(Claude) | worker 로그에 `INIT_COMPLETE` 없음, `runner-errors.log` | `~/.claude/settings.json`에 claude-mem 플러그인 활성(`enabledPlugins`), `npx claude-mem@13.24.23 repair` |
-| 세션 기록이 안 쌓임(Codex) | `codex_trust.py list`에서 키트 훅이 `trusted`인지 | 미신뢰면 `codex_trust.py trust --match "<키트 경로>"`. exec 세션은 설계상 제외(`SB_CODEX_CAPTURE_EXEC=1`로 강제) |
+| 세션 기록이 안 쌓임(Codex) | `codex_trust.py list`에서 키트 훅이 `trusted`인지 | 미신뢰면 `codex_trust.py trust --match "<키트 경로>"`. exec 세션은 기본 제외 — 기록만 켜려면 `~/.secondbrain/config/codex.json`에 `{"capture_exec": true}`, 시험용 강제는 `SB_CODEX_CAPTURE_EXEC=1` |
 | 특정 폴더만 안 쌓임 | 로그에 `Project excluded from tracking` | `~/.claude-mem/settings.json`의 `CLAUDE_MEM_EXCLUDED_PROJECTS` |
 | 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, `ollama pull bge-m3`, `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |

@@ -112,7 +112,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 ## Codex 관련 참고
 
 - Codex는 해시로 신뢰한 훅만 실행한다. 설치기가 신뢰 등록까지 하지만, 훅 명령이 바뀌거나 키트 위치를 옮기면 다시 필요하다: `python installer/codex_trust.py trust --match "<키트 경로>"` (현황: `... list`)
-- `codex exec` 자동화 세션은 캡처·주입하지 않는다(판정: 세션 로그 첫 줄의 originator). 자동화도 기록하려면 `SB_CODEX_CAPTURE_EXEC=1`.
+- `codex exec` 자동화 세션은 캡처·주입하지 않는다(판정: 세션 로그 첫 줄의 originator). 자동화도 기록만 하려면 `~/.secondbrain/config/codex.json`에 `{"capture_exec": true}`(브리핑·회수 주입은 계속 안 함), 시험용으로 전부 켜려면 `SB_CODEX_CAPTURE_EXEC=1`.
 - 전역 `~/.codex/AGENTS.override.md`가 있으면 `AGENTS.md`의 규칙 블록이 무시된다.
 
 ## 제거

@@ -114,6 +114,52 @@ class CodexAutomationCacheTest(unittest.TestCase):
             self.assertTrue(codex_hook.is_automation(payload))   # 확정 판정은 캐시
 
 
+class CodexCaptureExecConfigTest(unittest.TestCase):
+    """config/codex.json capture_exec — exec 자동화 세션은 기록만 하고 주입(브리핑·컨텍스트·회수)은 하지 않는다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        for p in (mock.patch.object(codex_hook, 'CACHE', d / 'cache'),
+                  mock.patch.dict(codex_hook.os.environ, {'SB_HOME': str(d / 'sbhome')}, clear=False)):
+            p.start()
+            self.addCleanup(p.stop)
+        for k in ('SB_CODEX_CAPTURE_EXEC', 'CLAUDE_MEM_INTERNAL', 'SB_CODEX_SKIP'):
+            codex_hook.os.environ.pop(k, None)
+        tp = d / 'rollout.jsonl'
+        tp.write_text(json.dumps({'type': 'session_meta', 'payload': {'originator': 'codex_exec'}}) + '\n')
+        self.payload = {'session_id': 'exec1', 'transcript_path': str(tp)}
+        self.cfg = d / 'sbhome' / 'config' / 'codex.json'
+
+    def set_cfg(self, text):
+        self.cfg.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg.write_text(text, encoding='utf-8')
+
+    def test_off_by_default(self):
+        self.assertTrue(codex_hook.is_automation(self.payload, capture=True))
+
+    def test_on_captures_but_does_not_inject(self):
+        self.set_cfg('{"capture_exec": true}')
+        self.assertFalse(codex_hook.is_automation(self.payload, capture=True))
+        self.assertTrue(codex_hook.is_automation(self.payload))   # 주입 쪽(브리핑·회수)은 그대로 건너뜀
+
+    def test_internal_runs_still_skipped(self):
+        self.set_cfg('{"capture_exec": true}')
+        codex_hook.os.environ['CLAUDE_MEM_INTERNAL'] = '1'
+        self.addCleanup(codex_hook.os.environ.pop, 'CLAUDE_MEM_INTERNAL', None)
+        self.assertTrue(codex_hook.is_automation(self.payload, capture=True))
+
+    def test_broken_or_non_true_config_is_off(self):
+        for text in ('{', '{"capture_exec": "yes"}', '[]'):
+            self.set_cfg(text)
+            self.assertTrue(codex_hook.is_automation(self.payload, capture=True), text)
+
+    def test_context_event_is_not_a_capture_event(self):
+        self.assertNotIn('context', codex_hook.CAPTURE_EVENTS)
+        self.assertEqual(set(codex_hook.CAPTURE_EVENTS) | {'context'}, set(codex_hook.EVENTS))
+
+
 class HookOutputEncodingTest(unittest.TestCase):
     def test_session_context_output_is_ascii(self):
         sc = load('sbkit_session_context', 'hooks/session_context.py')
