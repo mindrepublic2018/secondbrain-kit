@@ -490,6 +490,27 @@ def resume_rows(project: str):
     return out[:RESUME_CANDIDATES]
 
 
+def resume_filter(items, project: str, cwd: str):
+    """이어 하기 후보에 일반 주입과 같은 상태층 조건 필터(sb_filter: 조회 범위·대체 메모리·신선도·scope 정책·사실 연결)를 건다.
+    일반 주입은 회수 서버가 이 필터를 거는데 이어 하기는 DB 를 직접 읽으므로 여기서 건다.
+    필터를 못 쓰면 아무것도 넣지 않는다(닫힘) — 조회 범위 밖 기록이 새지 않게."""
+    if not items:
+        return []
+    try:
+        import sb_filter
+        import sb_recalld
+        ids = [it["id"] for it in items]
+        params = sb_recalld.recall_params("", project, len(ids), cwd or None, "inject")
+        allowed = [x for x in params["allowed"].split(",") if x.strip()] if "allowed" in params else None
+        ctx = sb_filter.Ctx(purpose="inject", scope_id=params.get("scope") or None, project=project or None,
+                            allowed_scopes=allowed)
+        res = sb_filter.apply(ids, sb_recalld.Engine._meta(ids), ctx)
+    except Exception:
+        return []
+    by_id = {it["id"]: it for it in items}
+    return [{**by_id[i], "note": (res.notes.get(i) or {}).get("note", "")} for i in res.kept if i in by_id]
+
+
 def _day(d) -> int:
     """'YYYY-MM-DD' → 날짜 서수(모르면 0)."""
     try:
@@ -744,7 +765,8 @@ def _main_locked(raw, prompt, sid, project, state_path, corr, full=True):
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
     # 짧은 이어 하기 프롬프트('어디까지 했지?')에는 기간 안내·Stop 게이트를 걸지 않는다(예전에도 걸리지 않았다).
     hint = TIME_HINT if full and is_history_question(prompt) else ""
-    resumed = (resume_pick(enrich(resume_rows(project), sid), project, seen | {it["id"] for it in fresh})
+    resumed = (resume_pick(enrich(resume_filter(resume_rows(project), project, str(raw.get("cwd") or "")), sid),
+                           project, seen | {it["id"] for it in fresh})
                if resume and time.time() - t0 <= LATE_EXTRAS else [])
     # 위키는 관측 회수가 늦어 워커로 내려간 경우에도 따로 묻는다(위키 조회는 수십 ms, 서버가 죽었으면 바로 실패해 빈 목록).
     # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
@@ -791,6 +813,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr, full=True):
     if resumed:
         rbodies = _bodies([it["id"] for it in resumed]) if BODIES > 0 and not late else {}
         rlines = [f"- #{it['id']} {it.get('date', '')} {it.get('project', '')[:18]} · {it['title'][:70]}"
+                  + (f" ⚑{it['note'][:80]}" if it.get("note") else "")
                   + (("\n    ↳ " + rbodies[it["id"]]) if it["id"] in rbodies else "") for it in resumed]
         ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·이어 하기] 이 프로젝트의 최근 남은 일·결론 기록(최신순"
                + (", 요지 포함" if rbodies else "") + "). 기록 당시의 스냅샷이다 — 남은 일을 답하기 전에 본문을 읽고(`sb get %s`), "

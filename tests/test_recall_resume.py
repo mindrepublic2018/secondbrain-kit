@@ -35,6 +35,7 @@ class RunHook:
         tc.addCleanup(self.tmp.cleanup)
         self.state = os.path.join(self.tmp.name, 'sid.json')
         self.logs, self.out, self.searches, self.resume_calls = [], [], 0, 0
+        self.filter = None
 
     def run(self, prompt, items=None, resume=None, full=None):
         items = [] if items is None else items
@@ -51,6 +52,7 @@ class RunHook:
             mock.patch.object(sb_recall, 'BACKEND', 'recalld'),
             mock.patch.object(sb_recall, 'recalld_search', fake_search),
             mock.patch.object(sb_recall, 'resume_rows', fake_rows),
+            mock.patch.object(sb_recall, 'resume_filter', self.filter or (lambda its, project, cwd: its)),
             mock.patch.object(sb_recall, 'enrich', lambda its, sid: its),
             mock.patch.object(sb_recall, 'superseded_ids', lambda: set()),
             mock.patch.object(sb_recall, 'wiki_search', lambda p: []),
@@ -233,6 +235,47 @@ class ResumeFlowTests(unittest.TestCase):
                 sb_recall.main()
         self.assertEqual(len(calls), 1)
         self.assertEqual((calls[0][1], calls[0][3], calls[0][6]), ('남은건?', 'demo', False))
+
+    def test_state_filter_is_applied_to_resume_candidates(self):
+        h = RunHook(self)
+        seen = []
+
+        def only_done(items, project, cwd):
+            seen.append((project, cwd))
+            return [dict(it, note='이후 대체됨: 새 결정') for it in items if it['id'] == 13]
+        h.filter = only_done
+        ctx = h.run('남은 작업 알려줘')
+        self.assertEqual(seen, [('demo', '/x/demo')])
+        self.assertNotIn('#11', ctx)
+        self.assertIn('#13', ctx)
+        self.assertIn('⚑이후 대체됨: 새 결정', ctx)
+        self.assertEqual(h.logs[-1]['resume'], [13])
+
+    def test_resume_filter_uses_sb_filter_and_fails_closed(self):
+        import sb_filter
+        import sb_recalld
+        rows = [OPEN1, DONE1, DONE2]
+        got = {}
+
+        def fake_apply(ids, meta, ctx, *a, **k):
+            got.update(ids=list(ids), purpose=ctx.purpose, project=ctx.project, allowed=ctx.allowed_scopes, scope=ctx.scope_id)
+            return sb_filter.Result(kept=[14, 11], notes={14: {'note': '이후 확정: x'}}, dropped=[(13, 'out_of_range')])
+        with mock.patch.object(sb_recalld, 'recall_params', lambda *a: {'scope': '/x/demo', 'allowed': '/x/demo,/y'}), \
+                mock.patch.object(sb_recalld.Engine, '_meta', staticmethod(lambda ids: {i: {'project': 'demo'} for i in ids})), \
+                mock.patch.object(sb_filter, 'apply', fake_apply):
+            out = sb_recall.resume_filter(rows, 'demo', '/x/demo')
+        self.assertEqual([it['id'] for it in out], [14, 11])   # 필터가 정한 순서, 범위 밖(13)은 빠진다
+        self.assertEqual((out[0]['note'], out[1]['note']), ('이후 확정: x', ''))
+        self.assertEqual(got, {'ids': [11, 13, 14], 'purpose': 'inject', 'project': 'demo',
+                               'allowed': ['/x/demo', '/y'], 'scope': '/x/demo'})
+
+        def boom(*a, **k):
+            raise RuntimeError('filter down')
+        with mock.patch.object(sb_recalld, 'recall_params', lambda *a: {}), \
+                mock.patch.object(sb_recalld.Engine, '_meta', staticmethod(lambda ids: {})), \
+                mock.patch.object(sb_filter, 'apply', boom):
+            self.assertEqual(sb_recall.resume_filter(rows, 'demo', '/x/demo'), [])   # 필터를 못 쓰면 넣지 않는다
+        self.assertEqual(sb_recall.resume_filter([], 'demo', '/x/demo'), [])
 
     def test_switch_off(self):
         h = RunHook(self)
