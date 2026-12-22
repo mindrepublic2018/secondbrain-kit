@@ -51,17 +51,27 @@ SKIP_PREFIXES = tuple(x for x in os.environ.get("SB_RECALL_SKIP_PREFIXES", "").s
 SHORT_CMDS = re.compile(r"^(ㄱ+|ㄴ+|ㅇ+|ok|okay|yes|no|응|네|아니|계속|진행|진행해|진행시켜라?|해줘|해|고고|다시|취소|중단|멈춰|스톱|stop|continue|go)[.!~ ]*$", re.I)
 
 
-def gate(prompt: str) -> bool:
+def gate_base(prompt: str) -> bool:
+    """길이와 무관한 문턱 — 내부·자동화 세션, 슬래시 명령, 태그로 시작하는 입력은 어떤 주입도 하지 않는다."""
     if os.environ.get("CLAUDE_MEM_INTERNAL") == "1":   # claude-mem's own observer agent → recursion
         return False
     if os.environ.get("SB_RECALL", "1") == "0":
         return False
     p = prompt.strip()
-    if len(p) < MIN_PROMPT or p.startswith("/") or p.startswith("<"):
-        return False
-    if SHORT_CMDS.match(p):
+    if not p or p.startswith("/") or p.startswith("<"):
         return False
     if SKIP_PREFIXES and p.startswith(SKIP_PREFIXES):
+        return False
+    return True
+
+
+def gate(prompt: str) -> bool:
+    if not gate_base(prompt):
+        return False
+    p = prompt.strip()
+    if len(p) < MIN_PROMPT:
+        return False
+    if SHORT_CMDS.match(p):
         return False
     return True
 
@@ -419,6 +429,104 @@ def refine(items, prompt: str, project: str):
     return out
 
 
+# ── 이어 하기(2026-12-22) ─────────────────────────────────────────────────────────────
+# 30일 실측: 세션 187개 중 27개(14%)의 첫 프롬프트가 '남은 작업 알려줘' 류였다. 주제 단어가 없어 관측 주입은
+# 대부분 0건이었고(8자 안팎은 길이 문턱에서도 걸렸다), 기록을 연 6개 세션은 최근 기록을 세션 시작 색인에서 골라 열었다.
+# 같은 시점으로 되돌려 보면 27개 중 25개에서 아래 기준의 후보가 있었다 → 세션 첫 프롬프트가 이어 하기를 뜻하면
+# 그 프로젝트(형제 묶음 포함)의 최근 '남은 일'·결론 기록을 요지와 함께 따로 넣는다. 끄기 SB_RECALL_RESUME=0.
+RESUME = os.environ.get("SB_RECALL_RESUME", "1") != "0"
+RESUME_MAX = int(os.environ.get("SB_RECALL_RESUME_MAX", "4"))
+RESUME_EACH = 2            # '남은 일' 기록과 결론 기록을 이만큼씩(한쪽이 모자라면 다른 쪽으로 채운다)
+RESUME_SCAN = 400          # 프로젝트의 최근 기록을 이만큼 훑는다
+RESUME_CANDIDATES = 16     # 제목 기준을 통과한 후보를 이만큼만 DB 보강(enrich)에 넘긴다
+RESUME_SPAN_DAYS = 7       # 가장 새 후보보다 이만큼 넘게 오래된 기록은 뺀다(지난 일감의 결론이 끼지 않게)
+RESUME_PROMPT_MAX = 160    # 이보다 긴 프롬프트는 주제가 있는 요청으로 본다(일반 회수가 맡는다)
+RESUME_PROMPT = re.compile(r"남은\s*(작업|일(?![정부반자])|거(?![래리])|것|건(?![수강물])|개발|과제|이슈)|"
+                           r"나머지\s*(작업|개발|거(?![래리])|것|건(?![수강물]))|"
+                           r"이어서\s*(하|진행|작업|해|마무리)|이어\s*(가자|갈게|가자고)|마저\s*(하|진행|해)|"
+                           r"어디까지|하던\s*(거|것|작업|일)|못\s*다?\s*[한했]\s*(거|것|작업|일)")
+RESUME_OPEN_TITLE = re.compile(r"남은\s*(작업|일(?![정부반자])|과제|항목|이슈|개발)|다음\s*(세션|단계|작업|할)|"
+                               r"후속\s*(작업|과제|조치)|미결|할\s*일|HANDOFF|인계", re.I)
+RESUME_DONE_TITLE = re.compile(r"^\[\d{4}-\d{2}-\d{2}·(완료|결정|미결)\]")
+RESUME_SKIP_TITLE = re.compile(r"^\[automemory\]")   # 자동 메모리는 규칙이지 진행 상황이 아니다
+
+
+def wants_resume(prompt: str) -> bool:
+    """이어 하기·남은 일을 묻는 짧은 프롬프트면 True. 붙여 넣은 글·코드·URL 속 단어는 보지 않는다."""
+    text = " ".join(_PASTED.sub(" ", prompt).split())
+    return bool(text) and len(text) <= RESUME_PROMPT_MAX and bool(RESUME_PROMPT.search(text))
+
+
+def should_enter(prompt: str) -> bool:
+    """훅이 이 프롬프트를 다룰지 — 일반 문턱을 통과했거나, 짧아도 이어 하기 프롬프트일 때."""
+    return gate(prompt) or (RESUME and gate_base(prompt) and wants_resume(prompt))
+
+
+def resume_title_ok(title: str):
+    """이어 하기에 넣을 제목이면 종류('open' = 남은 일·다음 할 일, 'done' = sb save 결론 기록), 아니면 ''."""
+    t = title or ""
+    if RESUME_SKIP_TITLE.search(t) or SKIP_TITLE.search(t) or BRIEF_TITLE.search(t):
+        return ""
+    if RESUME_DONE_TITLE.search(t):
+        return "done"
+    return "open" if RESUME_OPEN_TITLE.search(t) else ""
+
+
+def resume_rows(project: str):
+    """이 프로젝트와 형제 묶음의 최근 기록 중 제목 기준을 통과한 후보(최신순). 읽기 전용, 실패하면 []."""
+    family = sorted(project_family(project))
+    if not family:
+        return []
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()}?mode=ro", uri=True, timeout=1)
+        rows = con.execute(f"SELECT id, title, project FROM observations WHERE project IN ({','.join('?' * len(family))}) "
+                           "ORDER BY created_at_epoch DESC LIMIT ?", [*family, RESUME_SCAN]).fetchall()
+        con.close()
+    except Exception:
+        return []
+    out = [{"id": oid, "date": "", "kind": "", "title": title or "", "project": proj or ""}
+           for oid, title, proj in rows if resume_title_ok(title)]
+    return out[:RESUME_CANDIDATES]
+
+
+def _day(d) -> int:
+    """'YYYY-MM-DD' → 날짜 서수(모르면 0)."""
+    try:
+        import datetime
+        return datetime.date.fromisoformat(str(d)[:10]).toordinal()
+    except ValueError:
+        return 0
+
+
+def resume_pick(items, project: str, exclude: set):
+    """후보(최신순)에서 넣을 기록을 고른다 — 이미 보여 준 것·대체된 것·같은 제목은 빼고, 이 프로젝트 것을 형제보다 먼저,
+    '남은 일'과 결론을 RESUME_EACH 건씩(한쪽이 모자라면 다른 쪽으로 채워 RESUME_MAX 건까지).
+    가장 새 후보보다 RESUME_SPAN_DAYS 넘게 오래된 기록은 뺀다."""
+    drop = superseded_ids()
+    cands, titles = [], set()
+    for it in items or []:
+        kind = resume_title_ok(it.get("title", ""))
+        key = re.sub(r"\s+", " ", it.get("title", "")).strip().lower()
+        if not kind or it["id"] in exclude or it["id"] in drop or key in titles:
+            continue
+        titles.add(key)
+        cands.append((kind, it))
+    newest = max((_day(it.get("_d")) for _, it in cands), default=0)
+    cands = [c for c in cands if not _day(c[1].get("_d")) or newest - _day(c[1].get("_d")) <= RESUME_SPAN_DAYS]
+    cands.sort(key=lambda c: (c[1].get("project") or "") != project)   # 안정 정렬 — 같은 쪽 안에서는 최신순 유지
+    n_open = sum(1 for k, _ in cands if k == "open")
+    n_done = len(cands) - n_open
+    quota = {"open": min(n_open, max(RESUME_EACH, RESUME_MAX - n_done)),
+             "done": min(n_done, max(RESUME_EACH, RESUME_MAX - n_open))}
+    out = []
+    for kind, it in cands:
+        if quota[kind] > 0 and len(out) < RESUME_MAX:
+            quota[kind] -= 1
+            out.append(it)
+    return out
+
+
 def _write_state(path: str, st: dict) -> None:
     """세션 상태 파일 쓰기(실패해도 훅을 막지 않는다)."""
     try:
@@ -555,7 +663,8 @@ def main():
     os.makedirs(STATE_DIR, exist_ok=True)
     internal = os.environ.get("CLAUDE_MEM_INTERNAL") == "1" or os.environ.get("SB_RECALL", "1") == "0"
     corr = "" if internal else correction_note(sid, prompt, str(raw.get("cwd") or ""))
-    if not gate(prompt):
+    full = gate(prompt)
+    if not full and not should_enter(prompt):
         emit(corr)
         return
     # claude-mem 의 project 는 cwd 폴더 이름이다(sb_scope id 와 다른 이름공간 — 의도된 분리).
@@ -576,13 +685,13 @@ def main():
     except Exception:
         lk = None
     try:
-        _main_locked(raw, prompt, sid, project, state_path, corr)
+        _main_locked(raw, prompt, sid, project, state_path, corr, full)
     finally:
         if lk:
             lk.__exit__()
 
 
-def _main_locked(raw, prompt, sid, project, state_path, corr):
+def _main_locked(raw, prompt, sid, project, state_path, corr, full=True):
     ph = prompt_hash(prompt)
     seen_wiki = set()
     st = {}
@@ -601,13 +710,19 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     prior = st.get("n", 1) if st else 0
     if not isinstance(prior, int):
         prior = 1
+    # 이어 하기는 세션 첫 프롬프트에서만. 일반 문턱에 못 미친 짧은 프롬프트는 이어 하기일 때만 여기까지 온다 —
+    # 세션 중간이면 예전처럼 아무것도 하지 않는다(셈·집계도 그대로).
+    resume = RESUME and prior == 0 and wants_resume(prompt)
+    if not full and not resume:
+        emit(corr)
+        return
     # 셈만 먼저 올린다. last_prompt_sha 는 회수가 끝난 뒤(맨 끝)에만 남긴다 — 실패한 프롬프트를 다시 보냈을 때 막히지 않게.
     _write_state(state_path, {**st, "n": prior + 1, "updated": time.time()})
     midsession_skip = prior > 0 and MIDSESSION != "all" and not wants_recall_midsession(prompt)
     t0 = time.time()
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
-    if midsession_skip:
+    if midsession_skip or not full:   # 짧은 이어 하기 프롬프트는 주제 단어가 없다 — 일반 검색은 하지 않는다
         items = []
     elif BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
         items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
@@ -627,7 +742,10 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
             return
     items = refine(enrich(items, sid), prompt, project)
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
-    hint = TIME_HINT if is_history_question(prompt) else ""
+    # 짧은 이어 하기 프롬프트('어디까지 했지?')에는 기간 안내·Stop 게이트를 걸지 않는다(예전에도 걸리지 않았다).
+    hint = TIME_HINT if full and is_history_question(prompt) else ""
+    resumed = (resume_pick(enrich(resume_rows(project), sid), project, seen | {it["id"] for it in fresh})
+               if resume and time.time() - t0 <= LATE_EXTRAS else [])
     # 위키는 관측 회수가 늦어 워커로 내려간 경우에도 따로 묻는다(위키 조회는 수십 ms, 서버가 죽었으면 바로 실패해 빈 목록).
     # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
     # 구역(위키·노트·헤르메스 …)마다 WIKI_MAX 건까지 — 큰 구역이 정본 위키 자리를 차지하지 않게 따로 센다.
@@ -639,14 +757,20 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
             continue
         per_group[g] = per_group.get(g, 0) + 1
         wiki.append(w)
-    if midsession_skip:   # 관측 검색을 하지 않았다 — 주입·빈 결과 집계에 넣지 않게 ids 없이 남긴다
+    if not full and not resumed:   # 짧은 이어 하기 프롬프트인데 후보가 없다 — 검색하지 않았으므로 빈 결과로 세지 않는다
+        recall_log({"sid": hashlib_sid(sid), "project": project, "skip": "resume-empty", "resume": [],
+                    "ms": int((time.time() - t0) * 1000)})
+    elif midsession_skip:   # 관측 검색을 하지 않았다 — 주입·빈 결과 집계에 넣지 않게 ids 없이 남긴다
         recall_log({"sid": hashlib_sid(sid), "project": project, "skip": "midsession", "hint": bool(hint),
                     "wiki": [w["page"] for w in wiki], "ms": int((time.time() - t0) * 1000)})
     else:
-        recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
-                    "hint": bool(hint), "gated": gated, "wiki": [w["page"] for w in wiki],
-                    "ms": int((time.time() - t0) * 1000)})
-    if not fresh and not hint and not wiki:
+        event = {"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh + resumed],
+                 "hint": bool(hint), "gated": gated, "wiki": [w["page"] for w in wiki],
+                 "ms": int((time.time() - t0) * 1000)}
+        if resume:   # 이어 하기로 넣은 기록(ids 에도 들어 있다) — 빈 목록이면 후보가 없었다는 뜻
+            event["resume"] = [it["id"] for it in resumed]
+        recall_log(event)
+    if not fresh and not hint and not wiki and not resumed:
         _write_state(state_path, {**st, "n": prior + 1, "last_prompt_sha": ph, "updated": time.time()})
         emit(corr)
         return
@@ -664,6 +788,14 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
            + ". 답에 과거 결정·수치·경위가 들어가면 먼저 본문을 읽는다: `sb get %s`"
            % " ".join(str(i) for i in shown)
            + " (또는 get_observations([ID])). 관련 없으면 무시한다.\n" + body) if fresh else ""
+    if resumed:
+        rbodies = _bodies([it["id"] for it in resumed]) if BODIES > 0 and not late else {}
+        rlines = [f"- #{it['id']} {it.get('date', '')} {it.get('project', '')[:18]} · {it['title'][:70]}"
+                  + (("\n    ↳ " + rbodies[it["id"]]) if it["id"] in rbodies else "") for it in resumed]
+        ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·이어 하기] 이 프로젝트의 최근 남은 일·결론 기록(최신순"
+               + (", 요지 포함" if rbodies else "") + "). 기록 당시의 스냅샷이다 — 남은 일을 답하기 전에 본문을 읽고(`sb get %s`), "
+               % " ".join(str(it["id"]) for it in resumed)
+               + "미결 목록(`sb loops list`)·PRD/HANDOFF·git 실측과 대조한다.\n" + "\n".join(rlines))
     canon = [w for w in wiki if (w.get("group") or WIKI_GROUP) == WIKI_GROUP]
     if canon:
         ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·위키] 관련 있을 수 있는 LLM Wiki 정본 페이지(제목만). "
@@ -681,7 +813,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
         ctx = corr + "\n\n" + ctx
     try:
         with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump({"ids": sorted(seen | {it["id"] for it in fresh}), "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
+            json.dump({"ids": sorted(seen | {it["id"] for it in fresh} | {it["id"] for it in resumed}), "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
                        "last_prompt_sha": ph, "n": prior + 1, "updated": time.time()}, fh)
     except Exception:
         pass
