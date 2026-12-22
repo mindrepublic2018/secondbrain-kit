@@ -511,6 +511,15 @@ def resume_filter(items, project: str, cwd: str):
     return [{**by_id[i], "note": (res.notes.get(i) or {}).get("note", "")} for i in res.kept if i in by_id]
 
 
+def scope_restricted() -> bool:
+    """이 세션에 조회 범위 제한(SB_ALLOWED_SCOPES)이 걸려 있나. 판정 자체를 못 하면 걸린 것으로 본다."""
+    try:
+        import sb_filter
+        return sb_filter.allowed_scopes_env() is not None
+    except Exception:
+        return True
+
+
 def _day(d) -> int:
     """'YYYY-MM-DD' → 날짜 서수(모르면 0)."""
     try:
@@ -753,6 +762,10 @@ def _main_locked(raw, prompt, sid, project, state_path, corr, full=True):
             if time.time() - t0 > SEARCH_BUDGET - WORKER_FALLBACK_MIN:   # 기다리느라 예산을 다 썼다 — 훅 제한을 넘기지 않게
                 raise TimeoutError("recall budget spent")
             items = search(prompt, project)
+            # 워커 폴백은 회수 서버의 조건 필터를 거치지 않는다. 조회 범위(SB_ALLOWED_SCOPES)가 걸린 세션이면
+            # 같은 필터를 여기서 건다(못 쓰면 넣지 않는다) — 서버가 내려가 있을 때 범위 밖 기록이 새지 않게.
+            if scope_restricted():
+                items = resume_filter(items, project, str(raw.get("cwd") or ""))
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,

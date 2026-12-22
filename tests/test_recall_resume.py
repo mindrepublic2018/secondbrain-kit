@@ -43,7 +43,7 @@ class RunHook:
 
         def fake_search(*_a, **_k):
             self.searches += 1
-            return list(items)
+            return None if getattr(self, 'none_from_recalld', False) else list(items)
 
         def fake_rows(_project):
             self.resume_calls += 1
@@ -276,6 +276,16 @@ class ResumeFlowTests(unittest.TestCase):
                 mock.patch.object(sb_filter, 'apply', boom):
             self.assertEqual(sb_recall.resume_filter(rows, 'demo', '/x/demo'), [])   # 필터를 못 쓰면 넣지 않는다
         self.assertEqual(sb_recall.resume_filter([], 'demo', '/x/demo'), [])
+
+    def test_worker_fallback_is_filtered_when_scope_is_restricted(self):
+        for restricted, expect in ((True, False), (False, True)):
+            h = RunHook(self)
+            h.filter = lambda its, project, cwd: [it for it in its if it['id'] != 5]
+            with mock.patch.object(sb_recall, 'search', lambda p, proj: [row(5, '라우터 관리자 화면 접속 문제')]), \
+                    mock.patch.object(sb_recall, 'scope_restricted', lambda: restricted):
+                h.none_from_recalld = True
+                ctx = h.run('라우터 관리자 화면 접속이 안 되는 문제 확인해줘')
+            self.assertEqual('#5' in ctx, expect, restricted)
 
     def test_switch_off(self):
         h = RunHook(self)
