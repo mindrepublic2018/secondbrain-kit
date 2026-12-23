@@ -503,6 +503,55 @@ class RecallSelfTestTests(unittest.TestCase):
             self.assertEqual(sb_health.check_reranker().get('skipped'), 'rerank off by setting')
         with patch.object(sb_recalld, 'is_up', return_value=False):
             self.assertTrue(sb_health.check_reranker()['ok'])
+    def ko_index(self, home, max_id):
+        import sqlite3
+        path = Path(home) / 'ko_fts.sqlite'
+        con = sqlite3.connect(str(path))
+        con.execute('CREATE TABLE ko_meta (key TEXT, value TEXT)')
+        con.execute("INSERT INTO ko_meta VALUES ('max_id', ?)", (str(max_id),))
+        con.commit()
+        con.close()
+        return str(path)
+
+    def test_sample_skips_records_the_index_has_not_reached(self) -> None:
+        import io
+        import sb_recalld
+        con = self.db([(10, 'work', '거래처 단가 계약 회신 정리 완료', 1_000_000),
+                       (11, 'work', '색인이 아직 닿지 않은 새 기록 제목', 1_000_000)])
+        asked = []
+
+        def fake(url, timeout=0):
+            asked.append(url)
+            return io.BytesIO(json.dumps({'items': [{'id': 10}]}).encode('utf-8'))
+
+        with tempfile.TemporaryDirectory() as home, \
+                patch.dict(os.environ, {'SB_KO_INDEX': self.ko_index(home, 10)}), \
+                patch.object(sb_recalld, 'is_up', return_value=True), \
+                patch.object(sb_recalld, 'superseded_ids', return_value=set()), \
+                patch.object(sb_health.urllib.request, 'urlopen', side_effect=fake):
+            r = sb_health.check_recall(con)
+        self.assertTrue(r['ok'])
+        self.assertEqual(r['sample_id'], 10)
+        self.assertEqual(len(asked), 1)
+
+    def test_index_lag_warns_only_when_backlog_is_old(self) -> None:
+        import time as _t
+        now = int(_t.time() * 1000)
+        lag = sb_health.KO_WARN + 5
+        fresh = self.db([(i, 'work', 't', now - 10 * 60_000) for i in range(1, lag + 1)])
+        stale = self.db([(i, 'work', 't', now - (sb_health.KO_STALE_MINUTES + 30) * 60_000) for i in range(1, lag + 1)])
+        with tempfile.TemporaryDirectory() as home, \
+                patch.dict(os.environ, {'SB_KO_INDEX': self.ko_index(home, 0)}):
+            waiting = sb_health.check_ko(lag, fresh)
+            behind = sb_health.check_ko(lag, stale)
+            no_db = sb_health.check_ko(lag)
+            small = sb_health.check_ko(3, stale)
+        self.assertTrue(waiting['ok'])
+        self.assertEqual(waiting['lag'], lag)
+        self.assertFalse(behind['ok'])
+        self.assertEqual(behind['fix'], 'ko')
+        self.assertFalse(no_db['ok'])
+        self.assertTrue(small['ok'])
 
     def test_usage_counts_recent_events_only(self) -> None:
         with tempfile.TemporaryDirectory() as home:

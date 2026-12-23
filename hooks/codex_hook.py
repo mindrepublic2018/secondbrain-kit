@@ -11,7 +11,10 @@ claude-mem Codex 플러그인의 훅은 명령을 바꿀 수 없어 `codex exec`
   1) 환경변수 CLAUDE_MEM_INTERNAL=1 또는 SB_CODEX_SKIP=1
   2) transcript_path 가 없음(ephemeral/원격 세션)
   3) transcript 첫 줄 session_meta.payload.originator == "codex_exec"
-SB_CODEX_CAPTURE_EXEC=1 이면 exec 도 캡처한다. 판정은 session_id 별로 캐시한다.
+SB_CODEX_CAPTURE_EXEC=1 이면 exec 도 캡처한다(브리핑·회수 주입까지 — 시험용).
+<SB_HOME>/config/codex.json 의 {"capture_exec": true} 는 기록만 켠다: exec 세션의 프롬프트·도구 사용·요약은
+claude-mem 에 남기고, 세션 브리핑·claude-mem 컨텍스트·회수 주입은 지금처럼 넣지 않는다.
+판정은 session_id 별로 캐시한다.
 항상 exit 0 (중계 대상의 실패도 세션을 막지 않는다).
 """
 import json
@@ -24,10 +27,27 @@ from pathlib import Path
 
 EVENTS = ('context', 'session-init', 'file-context', 'observation', 'summarize')
 CACHE = Path(tempfile.gettempdir()) / 'sb-codex-hook'
+CAPTURE_EVENTS = ('session-init', 'file-context', 'observation', 'summarize')   # 기록 이벤트('context' 는 주입)
 
 
-def is_automation(payload: dict) -> bool:
+def _config_path() -> Path:
+    return Path(os.environ.get('SB_HOME') or '~/.secondbrain').expanduser() / 'config' / 'codex.json'
+
+
+def capture_exec_configured() -> bool:
+    """설정 파일로 exec 자동화 세션 기록을 켰는가(읽기 실패는 꺼짐)."""
+    try:
+        return json.loads(_config_path().read_text(encoding='utf-8')).get('capture_exec') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def is_automation(payload: dict, capture: bool = False) -> bool:
+    """자동화(건너뛸) 세션인가. capture=True 는 기록 이벤트 — 설정으로 exec 기록을 켰으면 자동화도 받는다."""
     if os.environ.get('SB_CODEX_CAPTURE_EXEC') == '1':
+        return False
+    if capture and os.environ.get('CLAUDE_MEM_INTERNAL') != '1' and os.environ.get('SB_CODEX_SKIP') != '1' \
+            and capture_exec_configured():
         return False
     if os.environ.get('CLAUDE_MEM_INTERNAL') == '1' or os.environ.get('SB_CODEX_SKIP') == '1':
         return True
@@ -91,7 +111,7 @@ def main() -> None:
         payload = json.loads(raw.decode('utf-8') or '{}')
     except ValueError:
         payload = {}
-    if is_automation(payload):
+    if is_automation(payload, capture=event in CAPTURE_EVENTS):
         if event == 'context':  # Codex 는 SessionStart 에 빈 additionalContext 를 기대한다
             sys.stdout.write(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart',
                                                                 'additionalContext': ''}}))

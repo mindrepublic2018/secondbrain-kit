@@ -13,7 +13,7 @@ Opt-out: SB_RECALL=0 in the environment (used by nightly/automation callers).
 계측(2026-11-17): logs/recall.jsonl 한 줄에 후보마다 떨어진 단계('trace')와 회수를 건너뛴 사유('skip')를 남긴다.
 주입 동작은 바꾸지 않는다. 본문·제목·프롬프트 원문은 넣지 않는다. 끄기: SB_RECALL_TRACE=0.
 """
-import json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
@@ -313,17 +313,27 @@ def _fail_fields(fell_back: bool, client: str = "unknown") -> dict:
             "client": client, "arm": "keyword"}
 
 
-def gate(prompt: str) -> bool:
+def gate_base(prompt: str) -> bool:
+    """길이와 무관한 문턱 — 내부·자동화 세션, 슬래시 명령, 태그로 시작하는 입력은 어떤 주입도 하지 않는다."""
     if os.environ.get("CLAUDE_MEM_INTERNAL") == "1":   # claude-mem's own observer agent → recursion
         return False
     if os.environ.get("SB_RECALL", "1") == "0":
         return False
     p = prompt.strip()
-    if len(p) < MIN_PROMPT or p.startswith("/") or p.startswith("<"):
-        return False
-    if SHORT_CMDS.match(p):
+    if not p or p.startswith("/") or p.startswith("<"):
         return False
     if SKIP_PREFIXES and p.startswith(SKIP_PREFIXES):
+        return False
+    return True
+
+
+def gate(prompt: str) -> bool:
+    if not gate_base(prompt):
+        return False
+    p = prompt.strip()
+    if len(p) < MIN_PROMPT:
+        return False
+    if SHORT_CMDS.match(p):
         return False
     if is_followup(p):
         return False
@@ -577,19 +587,30 @@ EXCERPT_ITEM_CHARS = 300
 EXCERPT_BODY_CHARS = 900
 
 
-def _title_context(fresh):
-    """Render the existing title delivery without changing its output."""
+# 주입 머리말에 `sb get <ID…>` 명령을 적어 준다(기본 꺼짐 — 켜지 않으면 문구는 예전 그대로).
+# 2026-12-19 실측 7일: 주입 57회 중 본문을 연 것은 3회 — 여는 명령이 눈앞에 있도록.
+GET_HINT = os.environ.get("SB_RECALL_GET_HINT", "0") == "1"
+
+
+def _title_context(fresh, with_bodies=True):
+    """Render the existing title delivery without changing its output (GET_HINT·with_bodies 를 켜지 않는 한)."""
     lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}"
              + (f" ⚑{it['note'][:80]}" if it.get("note") else "") for it in fresh]
-    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
+    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 and with_bodies else {}
     if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
         lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
     body = "\n".join(lines)
     while len(body) > MAX_CHARS + BODY_CHARS * BODIES and len(lines) > 1:
         lines.pop(); body = "\n".join(lines)
+    if GET_HINT:
+        how = (". 답에 과거 결정·수치·경위가 들어가면 먼저 본문을 읽는다: `sb get %s`"
+               % " ".join(str(it["id"]) for it in fresh[:len(lines)])
+               + " (또는 get_observations([ID])). 관련 없으면 무시한다.\n")
+    else:
+        how = ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n"
     return (("[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록"
              + ("(상위 %d건은 요지 포함)" % len(bodies) if bodies else "(제목만)")
-             + ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n" + body)
+             + how + body)
             if fresh else "")
 
 
@@ -652,13 +673,13 @@ def wiki_context(wiki):
     return ctx
 
 
-def render_context(fresh, project):
-    if fresh and os.environ.get("SB_RECALL_DELIVERY") == "excerpt":
+def render_context(fresh, project, with_bodies=True):
+    if fresh and with_bodies and os.environ.get("SB_RECALL_DELIVERY") == "excerpt":
         try:
             return _excerpt_context(fresh, project)
         except Exception:
             pass
-    return _title_context(fresh)
+    return _title_context(fresh, with_bodies)
 
 
 # 검색 백엔드: worker(claude-mem 의미검색, 문턱 없음) | recalld(상주 형태소 색인 + 문턱)
@@ -676,23 +697,106 @@ def recalld_timeout() -> float:
     return v if v > 0 else RECALLD_TIMEOUT_DEFAULT
 
 
-def recalld_search(prompt: str, project: str, cwd: str = ""):
+# 회수 서버(recalld)가 꺼져 있거나 막 뜨는 중이면 이만큼(초) 기다렸다 다시 묻는다. 기본 0(끔 — 한 번 묻고 바로 워커로).
+# 서버는 6시간 쉬면 스스로 내려가고, 다시 뜨는 데 7초 안팎(형태소·벡터 적재) 걸린다. 2026-12-20 한 PC 실측: 실패 12건 중
+# 9건이 이 틈(바로 워커로 내려가 3초 만에 실패) — 그중 세션 첫 프롬프트가 여럿이었다. 10 으로 켜면 꺼진 상태에서
+# 첫 프롬프트 회수까지(위키·본문 포함) 9.6초였다. 다른 PC 는 재지 않았다.
+_WAIT_ENV = os.environ.get("SB_RECALLD_WAIT", "0").strip()
+try:
+    RECALLD_WAIT = max(0.0, float(_WAIT_ENV))
+except ValueError:
+    RECALLD_WAIT = 0.0          # 숫자가 아니면 끈다(훅은 어떤 값에도 죽지 않는다)
+WORKER_FALLBACK_MIN = 3.5   # 워커 폴백(요청 제한 3초)에 남겨 둘 시간
+SEARCH_BUDGET = 12.5        # 기다리다 이 시각이 지나면 워커 폴백을 건너뛰고 실패로 알린다
+LATE_EXTRAS = 9.0           # 대기로 이만큼 넘게 썼으면 위키·요지 본문은 건너뛴다(제목 목록만)
+WAIT_FAIL_MARK = "recalld-wait-failed"   # STATE_DIR 안. 이 시각 뒤 WAIT_FAIL_TTL 초 동안은 짧게만 기다린다
+WAIT_FAIL_TTL = 600
+
+
+def _recent_wait_failure() -> bool:
+    try:
+        return time.time() - os.path.getmtime(os.path.join(STATE_DIR, WAIT_FAIL_MARK)) < WAIT_FAIL_TTL
+    except OSError:
+        return False
+
+
+def _mark_wait_failure() -> None:
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, WAIT_FAIL_MARK), "w", encoding="utf-8") as fh:
+            fh.write(str(time.time()))
+    except OSError:
+        pass
+
+
+def _clear_wait_failure() -> None:
+    try:
+        os.remove(os.path.join(STATE_DIR, WAIT_FAIL_MARK))   # 이 훅이 만든 표시 파일만 지운다
+    except OSError:
+        pass
+
+
+def _recalld_wait(url: str, wait: float):
+    """서버가 꺼져 있으면 띄우고, 뜨는 중이면(포트는 잡혔지만 적재 중) wait 초까지 기다려 다시 묻는다. 끝내 못 쓰면 None."""
+    import sb_recalld
+    end = time.time() + max(0.0, wait)
+    started = False
+    while True:
+        remain = end - time.time()
+        if remain <= 0:
+            TRACE["recalld"] = "timeout"
+            if wait > 1.5:
+                _mark_wait_failure()
+            return None
+        try:
+            with urllib.request.urlopen(url, timeout=remain) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            _clear_wait_failure()
+            return d
+        except urllib.error.HTTPError:   # 서버가 떠서 오류로 답했다(500 등) — 기다려도 같다. 바로 워커로.
+            TRACE["recalld"] = "error"
+            return None
+        except Exception:
+            if not started:   # 꺼져 있으면 띄운다(떠 있으면 확인만). 적재 중이라 늦은 경우도 여기로 온다.
+                started = True
+                try:
+                    sb_recalld.ensure_running()
+                except Exception:
+                    pass
+            time.sleep(min(0.3, max(0.0, end - time.time())))
+
+
+def recalld_search(prompt: str, project: str, cwd: str = "", wait: float = None):
     """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백).
+    wait(기본 SB_RECALLD_WAIT)가 0 보다 크면 서버가 뜰 때까지 그만큼 기다려 다시 묻는다.
     상태층 조건 필터(sb_filter)는 서버가 적용한다 — scope 와 조회 범위만 넘긴다."""
     try:
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
             sb_recalld.recall_params(prompt[:QUERY_CHARS], project, FETCH, cwd or None, "inject"))
-        with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
-            d = json.loads(r.read().decode("utf-8"))
     except Exception as exc:
-        TRACE["recalld"] = _recalld_error(exc)   # 계측: 왜 워커로 넘어갔나
-        try:
-            import sb_recalld
-            sb_recalld.ensure_running()
-        except Exception:
-            pass
+        TRACE["recalld"] = _recalld_error(exc)
         return None
+    if wait is None:
+        wait = RECALLD_WAIT
+        # 자동 기동이 꺼졌거나, 직전에 기다려도 못 뜬 서버(고장)면 길게 기다리지 않는다 — 매 프롬프트가 늦어지지 않게.
+        if wait > 0 and not (sb_recalld.autostart_allowed() and not _recent_wait_failure()):
+            wait = 1.5
+    if wait > 0:
+        d = _recalld_wait(url, wait)
+        if d is None:
+            return None
+    else:
+        try:
+            with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
+                d = json.loads(r.read().decode("utf-8"))
+        except Exception as exc:
+            TRACE["recalld"] = _recalld_error(exc)   # 계측: 왜 워커로 넘어갔나
+            try:
+                sb_recalld.ensure_running()
+            except Exception:
+                pass
+            return None
     if d.get("db") and d["db"] != sb_recalld.db_path():   # 다른 DB 를 보는 서버(테스트 등) — 쓰지 않는다
         TRACE["recalld"] = "db"
         return None
@@ -822,6 +926,33 @@ def enrich(items, content_session_id: str):
 BRIEF_TITLE = re.compile(os.environ.get("SB_RECALL_AUTO_TITLE") or r"daily\s*brief|데일리\s*브리핑|daily\s*브리핑", re.I)
 BRIEF_PROMPT = re.compile(os.environ.get("SB_RECALL_AUTO_PROMPT") or r"브리핑|brief|데일리|daily", re.I)
 CROSS_MIN_SHARED = 2
+# 자동 생성 스냅샷(컴팩트 직전 등)은 제목에 주제가 없어 주입해도 쓰이지 않는다 — sb recall 에는 그대로 나온다.
+# 정규식. 기본은 비어 있다(끔). 예: SB_RECALL_SKIP_TITLE='컴팩트 직전 스냅샷'
+_SKIP_TITLE_ENV = os.environ.get("SB_RECALL_SKIP_TITLE") or ""
+try:
+    SKIP_TITLE = re.compile(_SKIP_TITLE_ENV) if _SKIP_TITLE_ENV else None
+except re.error:
+    SKIP_TITLE = None           # 잘못된 정규식이면 끈다
+
+
+def skip_title(title: str) -> bool:
+    return bool(SKIP_TITLE and SKIP_TITLE.search(title or ""))
+
+
+# 세션 중간 프롬프트(2026-12-19 한 PC 실측: 주입 57회 중 열람 3회, 모두 세션 첫 프롬프트 — 중간 프롬프트 42회는 0회).
+# signal 이면 진행 중인 세션에서는 과거를 찾는 말이 있을 때만 관측을 주입한다. 기본 all(매번, 예전 그대로). 다른 PC 는 재지 않았다.
+MIDSESSION = os.environ.get("SB_RECALL_MIDSESSION", "all")
+# '이어서 진행해'·'기억해줘'처럼 진행 중인 세션의 일상 발화에 흔한 말은 넣지 않는다.
+RECALL_SIGNAL = re.compile(r"저번|지난\s*번|이전에|예전에|그때|전에\s*(했|만든|정한|말한|얘기|쓰던)|기억\s*(나|안\s*나)|어디까지|"
+                           r"남은\s*(작업|일|거|것|이슈)|하던|했던|됐던|정했던|결정(했|한|된)|경위|히스토리|이력|"
+                           r"과거|원래\s*(어떻게|뭐)")
+
+
+def wants_recall_midsession(prompt: str) -> bool:
+    """세션 중간 프롬프트라도 과거 기록을 찾는 말이면 True. 붙여 넣은 글·코드·URL 속 단어는 보지 않는다."""
+    return is_history_question(prompt) or bool(RECALL_SIGNAL.search(_PASTED.sub(" ", prompt)))
+
+
 
 
 def superseded_ids():
@@ -884,11 +1015,24 @@ def hook_project(cwd) -> str:
 ORDER = os.environ.get("SB_RECALL_ORDER", "date")
 
 
+def project_family(project: str) -> set:
+    """이 project 와 형제 묶음(config/project_groups.json) — 같은 프로젝트로 다룬다. 정본은 bin/sb_filter.siblings."""
+    if not project:
+        return set()
+    try:
+        import sb_filter
+        return set(sb_filter.siblings(project)) or {project}
+    except Exception:
+        return {project}
+
+
+
 def refine(items, prompt: str, project: str):
     drop = superseded_ids()
     want_brief = bool(BRIEF_PROMPT.search(prompt))
     ptoks = _tokens(prompt)
     pkey = norm_project(project)
+    own = {norm_project(name) for name in project_family(project)} or {pkey}   # 형제 묶음(없으면 자기만)
     out = []
     for it in items:
         if it["id"] in drop:
@@ -897,8 +1041,11 @@ def refine(items, prompt: str, project: str):
         if not want_brief and BRIEF_TITLE.search(it.get("title", "")):
             _t_drop(it["id"], "brief_title")
             continue
+        if skip_title(it.get("title", "")):
+            _t_drop(it["id"], "brief_title")   # 계측 단계는 제목 기준 제외로 같이 센다
+            continue
         proj = norm_project(it.get("project") or "")
-        if pkey and proj and proj != pkey and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
+        if pkey and proj and proj not in own and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
             _t_drop(it["id"], "cross_project")
             continue
         out.append(it)
@@ -906,12 +1053,148 @@ def refine(items, prompt: str, project: str):
     # 같은 프로젝트 우대는 그 기록 자체가 관련도 문턱을 넘을 때만(recalld 'pass'). 문턱 밖 같은 프로젝트 기록이
     # 관련 높은 다른 프로젝트 기록을 밀어내던 문제(11-16 검토 P1). worker 결과에는 'pass' 가 없어 예전처럼 우대한다.
     def same(it):
-        return bool(pkey) and it.get("pass", True) is not False and norm_project(it.get("project") or "") == pkey
+        return bool(pkey) and it.get("pass", True) is not False and norm_project(it.get("project") or "") in own
     if ORDER == "relevance":
         out.sort(key=lambda it: not same(it))
     else:
         out.sort(key=lambda it: (same(it), it.get("_d", "")), reverse=True)
     return out
+
+
+# ── 이어 하기(2026-12-22) ─────────────────────────────────────────────────────────────
+# 30일 실측: 세션 187개 중 27개(14%)의 첫 프롬프트가 '남은 작업 알려줘' 류였다. 주제 단어가 없어 관측 주입은
+# 대부분 0건이었고(8자 안팎은 길이 문턱에서도 걸렸다), 기록을 연 6개 세션은 최근 기록을 세션 시작 색인에서 골라 열었다.
+# 같은 시점으로 되돌려 보면 27개 중 25개에서 아래 기준의 후보가 있었다 → 세션 첫 프롬프트가 이어 하기를 뜻하면
+# 그 프로젝트(형제 묶음 포함)의 최근 '남은 일'·결론 기록을 요지와 함께 따로 넣는다. 기본 꺼짐, 켜기 SB_RECALL_RESUME=1.
+RESUME = os.environ.get("SB_RECALL_RESUME", "0") == "1"
+RESUME_MAX = int(os.environ.get("SB_RECALL_RESUME_MAX", "4"))
+RESUME_EACH = 2            # '남은 일' 기록과 결론 기록을 이만큼씩(한쪽이 모자라면 다른 쪽으로 채운다)
+RESUME_SCAN = 400          # 프로젝트의 최근 기록을 이만큼 훑는다
+RESUME_CANDIDATES = 16     # 제목 기준을 통과한 후보를 이만큼만 DB 보강(enrich)에 넘긴다
+RESUME_SPAN_DAYS = 7       # 가장 새 후보보다 이만큼 넘게 오래된 기록은 뺀다(지난 일감의 결론이 끼지 않게)
+RESUME_PROMPT_MAX = 160    # 이보다 긴 프롬프트는 주제가 있는 요청으로 본다(일반 회수가 맡는다)
+RESUME_PROMPT = re.compile(r"남은\s*(작업|일(?![정부반자])|거(?![래리])|것|건(?![수강물])|개발|과제|이슈)|"
+                           r"나머지\s*(작업|개발|거(?![래리])|것|건(?![수강물]))|"
+                           r"이어서\s*(하|진행|작업|해|마무리)|이어\s*(가자|갈게|가자고)|마저\s*(하|진행|해)|"
+                           r"어디까지|하던\s*(거|것|작업|일)|못\s*다?\s*[한했]\s*(거|것|작업|일)")
+RESUME_OPEN_TITLE = re.compile(r"남은\s*(작업|일(?![정부반자])|과제|항목|이슈|개발)|다음\s*(세션|단계|작업|할)|"
+                               r"후속\s*(작업|과제|조치)|미결|할\s*일|HANDOFF|인계", re.I)
+RESUME_DONE_TITLE = re.compile(r"^\[\d{4}-\d{2}-\d{2}·(완료|결정|미결)\]")
+RESUME_SKIP_TITLE = re.compile(r"^\[automemory\]")   # 자동 메모리는 규칙이지 진행 상황이 아니다
+
+
+def wants_resume(prompt: str) -> bool:
+    """이어 하기·남은 일을 묻는 짧은 프롬프트면 True. 붙여 넣은 글·코드·URL 속 단어는 보지 않는다."""
+    text = " ".join(_PASTED.sub(" ", prompt).split())
+    return bool(text) and len(text) <= RESUME_PROMPT_MAX and bool(RESUME_PROMPT.search(text))
+
+
+def should_enter(prompt: str) -> bool:
+    """훅이 이 프롬프트를 다룰지 — 일반 문턱을 통과했거나, 짧아도 이어 하기 프롬프트일 때."""
+    return gate(prompt) or (RESUME and gate_base(prompt) and wants_resume(prompt))
+
+
+def resume_title_ok(title: str):
+    """이어 하기에 넣을 제목이면 종류('open' = 남은 일·다음 할 일, 'done' = sb save 결론 기록), 아니면 ''."""
+    t = title or ""
+    if RESUME_SKIP_TITLE.search(t) or skip_title(t) or BRIEF_TITLE.search(t):
+        return ""
+    if RESUME_DONE_TITLE.search(t):
+        return "done"
+    return "open" if RESUME_OPEN_TITLE.search(t) else ""
+
+
+def resume_rows(project: str):
+    """이 프로젝트와 형제 묶음의 최근 기록 중 제목 기준을 통과한 후보(최신순). 읽기 전용, 실패하면 []."""
+    family = sorted(project_family(project))
+    if not family:
+        return []
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()}?mode=ro", uri=True, timeout=1)
+        rows = con.execute(f"SELECT id, title, project FROM observations WHERE project IN ({','.join('?' * len(family))}) "
+                           "ORDER BY created_at_epoch DESC LIMIT ?", [*family, RESUME_SCAN]).fetchall()
+        con.close()
+    except Exception:
+        return []
+    out = [{"id": oid, "date": "", "kind": "", "title": title or "", "project": proj or ""}
+           for oid, title, proj in rows if resume_title_ok(title)]
+    return out[:RESUME_CANDIDATES]
+
+
+def resume_filter(items, project: str, cwd: str):
+    """이어 하기 후보에 일반 주입과 같은 상태층 조건 필터(sb_filter: 조회 범위·대체 메모리·신선도·scope 정책·사실 연결)를 건다.
+    일반 주입은 회수 서버가 이 필터를 거는데 이어 하기는 DB 를 직접 읽으므로 여기서 건다.
+    필터를 못 쓰면 아무것도 넣지 않는다(닫힘) — 조회 범위 밖 기록이 새지 않게."""
+    if not items:
+        return []
+    try:
+        import sb_filter
+        import sb_recalld
+        ids = [it["id"] for it in items]
+        params = sb_recalld.recall_params("", project, len(ids), cwd or None, "inject")
+        allowed = [x for x in params["allowed"].split(",") if x.strip()] if "allowed" in params else None
+        ctx = sb_filter.Ctx(purpose="inject", scope_id=params.get("scope") or None, project=project or None,
+                            allowed_scopes=allowed)
+        res = sb_filter.apply(ids, sb_recalld.Engine._meta(ids), ctx)
+    except Exception:
+        return []
+    by_id = {it["id"]: it for it in items}
+    return [{**by_id[i], "note": (res.notes.get(i) or {}).get("note", "")} for i in res.kept if i in by_id]
+
+
+def scope_restricted() -> bool:
+    """이 세션에 조회 범위 제한(SB_ALLOWED_SCOPES)이 걸려 있나. 판정 자체를 못 하면 걸린 것으로 본다."""
+    try:
+        import sb_filter
+        return sb_filter.allowed_scopes_env() is not None
+    except Exception:
+        return True
+
+
+def _day(d) -> int:
+    """'YYYY-MM-DD' → 날짜 서수(모르면 0)."""
+    try:
+        import datetime
+        return datetime.date.fromisoformat(str(d)[:10]).toordinal()
+    except ValueError:
+        return 0
+
+
+def resume_pick(items, project: str, exclude: set):
+    """후보(최신순)에서 넣을 기록을 고른다 — 이미 보여 준 것·대체된 것·같은 제목은 빼고, 이 프로젝트 것을 형제보다 먼저,
+    '남은 일'과 결론을 RESUME_EACH 건씩(한쪽이 모자라면 다른 쪽으로 채워 RESUME_MAX 건까지).
+    가장 새 후보보다 RESUME_SPAN_DAYS 넘게 오래된 기록은 뺀다."""
+    drop = superseded_ids()
+    cands, titles = [], set()
+    for it in items or []:
+        kind = resume_title_ok(it.get("title", ""))
+        key = re.sub(r"\s+", " ", it.get("title", "")).strip().lower()
+        if not kind or it["id"] in exclude or it["id"] in drop or key in titles:
+            continue
+        titles.add(key)
+        cands.append((kind, it))
+    newest = max((_day(it.get("_d")) for _, it in cands), default=0)
+    cands = [c for c in cands if not _day(c[1].get("_d")) or newest - _day(c[1].get("_d")) <= RESUME_SPAN_DAYS]
+    cands.sort(key=lambda c: (c[1].get("project") or "") != project)   # 안정 정렬 — 같은 쪽 안에서는 최신순 유지
+    n_open = sum(1 for k, _ in cands if k == "open")
+    n_done = len(cands) - n_open
+    quota = {"open": min(n_open, max(RESUME_EACH, RESUME_MAX - n_done)),
+             "done": min(n_done, max(RESUME_EACH, RESUME_MAX - n_open))}
+    out = []
+    for kind, it in cands:
+        if quota[kind] > 0 and len(out) < RESUME_MAX:
+            quota[kind] -= 1
+            out.append(it)
+    return out
+
+
+def _write_state(path: str, st: dict) -> None:
+    """세션 상태 파일 쓰기(실패해도 훅을 막지 않는다)."""
+    try:
+        write_json_atomic(path, st)
+    except Exception:
+        pass
 
 
 def recall_log(event: dict) -> None:
@@ -1118,7 +1401,8 @@ def main():
                     "automation": True, "why": why, **_skip_field("automation")})
         emit(corr)
         return
-    if not gate(prompt):
+    full = gate(prompt)
+    if not full and not should_enter(prompt):
         skip_log(sid, _cwd_project(str(raw.get("cwd") or "")), gate_skip_reason(prompt) or "gate")
         emit(corr)
         return
@@ -1152,77 +1436,127 @@ def main():
     except Exception:
         lk = None
     try:
-        _main_locked(raw, prompt, sid, project, state_path, corr)
+        _main_locked(raw, prompt, sid, project, state_path, corr, full)
     finally:
         if lk:
             lk.__exit__()
 
 
-def _main_locked(raw, prompt, sid, project, state_path, corr):
+def _main_locked(raw, prompt, sid, project, state_path, corr, full=True):
     client = detect_client(raw)
     ph = prompt_hash(prompt)
     seen_wiki = set()
+    st = {}
     try:
-        st = json.load(open(state_path, encoding="utf-8")); seen = set(st.get("ids", []))
+        with open(state_path, encoding="utf-8") as fh:
+            st = json.load(fh)
+        seen = set(st.get("ids", []))
         last = st.get("last_prompt_sha") or (prompt_hash(st["last_prompt"]) if st.get("last_prompt") else "")
         seen_wiki = set(st.get("wiki", []))
     except Exception:
-        seen, last = set(), ""
+        st, seen, last = {}, set(), ""
     if ph == last:      # identical re-submission → nothing new to add
         skip_log(sid, project, "resubmit")
         emit(corr)
         return
+    # 이 세션에서 앞서 판정한 프롬프트 수. 셈이 없는 옛 상태 파일은 이미 진행 중인 세션으로 본다.
+    prior = st.get("n", 1) if st else 0
+    if not isinstance(prior, int):
+        prior = 1
+    # 이어 하기는 세션 첫 프롬프트에서만. 일반 문턱에 못 미친 짧은 프롬프트는 이어 하기일 때만 여기까지 온다 —
+    # 세션 중간이면 예전처럼 아무것도 하지 않는다(셈·집계도 그대로).
+    resume = RESUME and prior == 0 and wants_resume(prompt)
+    if not full and not resume:
+        skip_log(sid, project, gate_skip_reason(prompt) or "gate")
+        emit(corr)
+        return
+    # 셈만 먼저 올린다. last_prompt_sha 는 회수가 끝난 뒤(맨 끝)에만 남긴다 — 실패한 프롬프트를 다시 보냈을 때 막히지 않게.
+    _write_state(state_path, {**st, "n": prior + 1, "updated": time.time()})
+    midsession_skip = prior > 0 and MIDSESSION == "signal" and not wants_recall_midsession(prompt)
     TRACE.clear()       # 계측 메모는 프롬프트 한 번 단위
     t0 = time.time()
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
-    if BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
+    if midsession_skip or not full:   # 짧은 이어 하기 프롬프트는 주제 단어가 없다 — 일반 검색은 하지 않는다
+        items = []
+    elif BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
         items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
         gated = bool(items)
     fell = BACKEND == "recalld" and items is None   # 계측: recalld 가 답하지 못해 워커로 넘어갔는가
     if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
         try:
+            if time.time() - t0 > SEARCH_BUDGET - WORKER_FALLBACK_MIN:   # 기다리느라(SB_RECALLD_WAIT) 예산을 다 썼다
+                raise TimeoutError("recall budget spent")
             items = search(prompt, project)
+            # 워커 폴백은 회수 서버의 조건 필터를 거치지 않는다. 조회 범위(SB_ALLOWED_SCOPES)가 걸린 세션이면
+            # 같은 필터를 여기서 건다(못 쓰면 넣지 않는다) — 서버가 내려가 있을 때 범위 밖 기록이 새지 않게.
+            if scope_restricted():
+                items = resume_filter(items, project, str(raw.get("cwd") or ""))
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,
                         "ms": int((time.time() - t0) * 1000), **_fail_fields(fell, client)})
             sys.stderr.write(f"sb-recall: recall unavailable ({type(exc).__name__})\n")
+            _write_state(state_path, {**st, "n": prior, "updated": time.time()})   # 회수 못 한 프롬프트는 세지 않는다(첫 프롬프트 보존)
             emit("\n\n".join(x for x in (corr, FAIL_NOTICE) if x))
             return
     cands = _t_source(items)   # 계측: 거르기 전 후보(서버가 준 순서)
     items = refine(enrich(items, sid), prompt, project)
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
-    hint = TIME_HINT if is_history_question(prompt) else ""
+    # 짧은 이어 하기 프롬프트('어디까지 했지?')에는 기간 안내·Stop 게이트를 걸지 않는다(예전에도 걸리지 않았다).
+    hint = TIME_HINT if full and is_history_question(prompt) else ""
+    late = time.time() - t0 > LATE_EXTRAS   # 서버를 기다리느라 늦었으면 위키·요지 본문·이어 하기는 건너뛴다
+    resumed = (resume_pick(enrich(resume_filter(resume_rows(project), project, str(raw.get("cwd") or "")), sid),
+                           project, seen | {it["id"] for it in fresh})
+               if resume and not late else [])
     # 위키는 관측 회수가 늦어 워커로 내려간 경우에도 따로 묻는다(위키 조회는 수십 ms, 서버가 죽었으면 바로 실패해 빈 목록).
     # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
     # 구역(위키·노트 …)마다 WIKI_MAX 건까지 — 큰 구역이 정본 위키 자리를 차지하지 않게 따로 센다.
     wiki, per_group = [], {}
-    for w in (wiki_search(prompt) if BACKEND == "recalld" else []):
+    for w in (wiki_search(prompt) if BACKEND == "recalld" and not late else []):
         g = w.get("group") or WIKI_GROUP
         if w.get("page") in seen_wiki or per_group.get(g, 0) >= WIKI_MAX:
             continue
         per_group[g] = per_group.get(g, 0) + 1
         wiki.append(w)
-    recall_log(_traced({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
-                        "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
-                        **({"wiki": [w["page"] for w in wiki]} if wiki else {}),
-                        "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
-                        "kept": [it["id"] for it in items], "max": MAX_ITEMS,
-                        **({"enrich_failed": LAST["enrich_failed"]} if LAST.get("enrich_failed") else {})},
-                       cands, items, fresh, seen, project, fell, client))
-    if not fresh and not hint and not wiki:
+    if not full and not resumed:   # 짧은 이어 하기 프롬프트인데 후보가 없다 — 검색하지 않았으므로 빈 결과로 세지 않는다
+        recall_log({"sid": hashlib_sid(sid), "project": project, "skip": "resume-empty", "resume": [],
+                    "ms": int((time.time() - t0) * 1000)})
+    elif midsession_skip:   # 관측 검색을 하지 않았다 — 주입·빈 결과 집계에 넣지 않게 ids 없이 남긴다
+        recall_log({"sid": hashlib_sid(sid), "project": project, "skip": "midsession", "hint": bool(hint),
+                    **({"wiki": [w["page"] for w in wiki]} if wiki else {}), "ms": int((time.time() - t0) * 1000)})
+    else:
+        recall_log(_traced({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh + resumed],
+                            "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
+                            **({"wiki": [w["page"] for w in wiki]} if wiki else {}),
+                            # 이어 하기로 넣은 기록(ids 에도 들어 있다) — 빈 목록이면 후보가 없었다는 뜻
+                            **({"resume": [it["id"] for it in resumed]} if resume else {}),
+                            "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
+                            "kept": [it["id"] for it in items], "max": MAX_ITEMS,
+                            **({"enrich_failed": LAST["enrich_failed"]} if LAST.get("enrich_failed") else {})},
+                           cands, items, fresh, seen, project, fell, client))
+    if not fresh and not hint and not wiki and not resumed:
         emit(corr)
         return
-    ctx = (render_context(fresh, project) + wiki_context(wiki)).lstrip("\n")
+    ctx = render_context(fresh, project, not late)
+    if resumed:
+        rbodies = _bodies([it["id"] for it in resumed]) if BODIES > 0 else {}
+        rlines = [f"- #{it['id']} {it.get('date', '')} {it.get('project', '')[:18]} · {it['title'][:70]}"
+                  + (f" ⚑{it['note'][:80]}" if it.get("note") else "")
+                  + (("\n    ↳ " + rbodies[it["id"]]) if it["id"] in rbodies else "") for it in resumed]
+        ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·이어 하기] 이 프로젝트의 최근 남은 일·결론 기록(최신순"
+               + (", 요지 포함" if rbodies else "") + "). 기록 당시의 스냅샷이다 — 남은 일을 답하기 전에 본문을 읽고(`sb get %s`), "
+               % " ".join(str(it["id"]) for it in resumed)
+               + "미결 목록(`sb loops list`)·PRD/HANDOFF·git 실측과 대조한다.\n" + "\n".join(rlines))
+    ctx = (ctx + wiki_context(wiki)).lstrip("\n")
     if hint:
         ctx = (ctx + "\n" + hint).strip()
     if corr:
         ctx = corr + "\n\n" + ctx
     try:
-        write_json_atomic(state_path, {"ids": sorted(seen | {it["id"] for it in fresh}),
+        write_json_atomic(state_path, {"ids": sorted(seen | {it["id"] for it in fresh} | {it["id"] for it in resumed}),
                                        "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
-                                       "last_prompt_sha": ph, "updated": time.time()})
+                                       "last_prompt_sha": ph, "n": prior + 1, "updated": time.time()})
     except Exception:
         pass
     # recall_gate 의 Stop 게이트 기준 시각 — 기간·이력 질문에만 건다(회수 목록만 붙은 프롬프트는 제외: 매 답변 되돌림 방지)

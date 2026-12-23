@@ -50,6 +50,8 @@ import sb_lock  # noqa: E402
 OLLAMA_URL = os.environ.get('SB_OLLAMA_URL', 'http://127.0.0.1:11434')
 VECTOR_WARN = int(os.environ.get('SB_HEALTH_VECTOR_WARN', '30'))     # 이 수를 넘게 빠지면 경고
 KO_WARN = int(os.environ.get('SB_HEALTH_KO_WARN', '50'))
+# 색인은 매시간 갱신된다. 밀린 건수가 많아도 가장 오래 밀린 기록이 이 시간 안이면 다음 갱신을 기다리는 정상 상태다.
+KO_STALE_MINUTES = int(os.environ.get('SB_HEALTH_KO_STALE_MINUTES', '90'))
 NIGHTLY_MAX_AGE_DAYS = int(os.environ.get('SB_HEALTH_NIGHTLY_DAYS', '1'))
 DECISION_WARN = int(os.environ.get('SB_HEALTH_DECISION_WARN', '3'))
 OBSIDIAN_MAX_AGE_DAYS = int(os.environ.get('SB_HEALTH_OBSIDIAN_DAYS', '2'))
@@ -410,16 +412,37 @@ def check_vector(max_obs_ids) -> Dict[str, Any]:
             'fix': None if ok else ('ollama' if uses_ollama() else 'worker')}
 
 
-def check_ko(max_obs: int) -> Dict[str, Any]:
+def _ko_max_id() -> Optional[int]:
+    """한국어 색인이 반영한 마지막 기록 번호. 색인이 없거나 못 읽으면 None."""
     ko = Path(os.environ.get('SB_KO_INDEX') or sb_config.sb_path('index', 'ko_fts.sqlite'))
     try:
         with closing(_ro(ko)) as c:
-            m = int(dict(c.execute('SELECT key, value FROM ko_meta').fetchall()).get('max_id') or 0)
+            return int(dict(c.execute('SELECT key, value FROM ko_meta').fetchall()).get('max_id') or 0)
     except (sqlite3.Error, ValueError, OSError):
+        return None
+
+
+def check_ko(max_obs: int, db=None) -> Dict[str, Any]:
+    """밀린 건수가 KO_WARN 을 넘고, 가장 오래 밀린 기록이 KO_STALE_MINUTES 보다 오래됐을 때만 경고한다.
+    기록이 몰리는 시간대엔 한 시간 사이 50건을 쉽게 넘는데, 그건 지연이 아니라 다음 갱신 대기다."""
+    m = _ko_max_id()
+    if m is None:
         return {'ok': False, 'msg': '한국어 색인 없음', 'lag': None}
     lag = max_obs - m
     ok = lag <= KO_WARN
-    return {'ok': ok, 'lag': lag, 'msg': '' if ok else '한국어 색인 {}건 지연'.format(lag), 'fix': None if ok else 'ko'}
+    waiting = None
+    if not ok and db is not None:
+        try:
+            oldest = db.execute('SELECT MIN(created_at_epoch) FROM observations WHERE id > ?', (m,)).fetchone()[0]
+        except sqlite3.Error:
+            oldest = None
+        if oldest:
+            waiting = max(0, int((time.time() * 1000 - oldest) / 60000))
+            ok = waiting <= KO_STALE_MINUTES
+    out = {'ok': ok, 'lag': lag, 'msg': '' if ok else '한국어 색인 {}건 지연'.format(lag), 'fix': None if ok else 'ko'}
+    if waiting is not None:
+        out['waiting_minutes'] = waiting
+    return out
 
 
 def check_spool(prev: Dict[str, Any]) -> Dict[str, Any]:
@@ -518,8 +541,12 @@ def check_recall(db) -> Dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
     cutoff = int((time.time() - (sb_recalld.FRESH_MINUTES + 5) * 60) * 1000)
+    # 색인이 아직 닿지 않은 기록은 표본에서 뺀다 — 색인 지연은 ko-index 점검이 따로 알리고,
+    # 여기서까지 실패로 잡으면 원인 하나가 경고 둘('지연' + '회수 실패')로 나간다.
+    indexed_to = _ko_max_id()
     rows = db.execute('SELECT id, project, title FROM observations WHERE created_at_epoch < ? AND length(title) >= 12 '
-                      'ORDER BY id DESC LIMIT 40', (cutoff,)).fetchall()
+                      'AND id <= ? ORDER BY id DESC LIMIT 40',
+                      (cutoff, indexed_to if indexed_to else sys.maxsize)).fetchall()
     sample = next((r for r in rows if r[0] not in dead), None)
     if not sample:
         return {'ok': True, 'msg': '', 'skipped': 'no sample'}
@@ -583,7 +610,8 @@ def check_reranker() -> Dict[str, Any]:
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
-    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0, 'automation': 0}
+    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0,
+           'automation': 0, 'midsession_skips': 0}
 
     def rows(name):
         try:
@@ -601,6 +629,9 @@ def recall_usage(days: int = 7) -> Dict[str, Any]:
     for ev in rows('recall.jsonl'):
         if ev.get('automation'):   # 자동화로 판정해 회수를 건너뛴 줄(M3-T3)은 주입 시도가 아니다
             out['automation'] += 1
+            continue
+        if ev.get('skip') == 'midsession':   # 세션 중간 프롬프트라 관측 검색을 건너뛴 기록(SB_RECALL_MIDSESSION=history)
+            out['midsession_skips'] += 1
             continue
         if ev.get('skip') and 'ids' not in ev and 'failed' not in ev:
             continue               # 계측(2026-11-17): 짧은 프롬프트·재제출 등 회수를 건너뛴 사유만 적힌 줄도 시도가 아니다
@@ -728,7 +759,7 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         with closing(_ro(sb_config.claude_mem_db())) as db:
             ids = [r[0] for r in db.execute('SELECT id FROM observations')]
             out['vector'] = check_vector(ids)
-            out['ko-index'] = check_ko(_max_obs(db))
+            out['ko-index'] = check_ko(_max_obs(db), db)
             out['decisions'] = check_decisions(db)
             out['capture'] = check_capture(db)
             out['capture-marker'] = check_capture_marker(db)

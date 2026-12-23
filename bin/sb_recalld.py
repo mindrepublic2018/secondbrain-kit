@@ -55,6 +55,11 @@ FULL_SYNC_EVERY = float(os.environ.get('SB_RECALLD_FULL_SYNC_EVERY', '21600'))
 FRESH_MINUTES = 20         # 이보다 새 실시간 관찰은 회상 대상에서 뺀다(훅의 enrich 와 같은 기준)
 GATE_MATCHED, GATE_MATCHED_LOW, GATE_COVERAGE = 3, 2, 0.6
 RARE_DF = 0.10             # 이 비율 미만의 기록에만 나오는 단어를 '드문 단어'로 본다
+# 자동 주입(purpose=inject)은 기록마다 따로 거른다: 질문의 드문 단어가 그 기록 본문에 이만큼 이상 있어야 넣는다.
+# 1위 문서로 한 번 판정하고 나머지는 벡터 순서대로 넣던 방식은 비껴간 기록이 섞였다.
+# 2026-12-21 재생(과거 주입 389회·1111건, 실제 열람 35건): 3 이상 → 넣는 건수 426(−62%), 열람 27/35 유지,
+# 넣은 것 중 열람 3.2%→6.3%. 4 이상은 9.8%지만 열람 24/35 로 쓸모 있는 기록을 더 잃는다. 0 이면 끈다.
+INJECT_RARE_MIN = int(os.environ.get('SB_RECALL_INJECT_RARE', '0'))
 # 작업 지시·진행 질문에 흔한 일반 명사 — 판정에서 세지 않는다("원인 파악해서 수정해", "남은 이슈 개선해줘").
 # DOE 재검증: 관련 유지 0.99·모호 0.96 그대로, 진행·지시 질문 주입 4/12 → 0/12, 무관 주입 0.33 → 0.27.
 TASK_WORDS = frozenset('원인 파악 수정 확인 정리 진행 작업 문제 이슈 개선 상태 결과 내용 부분 방법 지금 다음 단계 남 뭐 '
@@ -84,13 +89,19 @@ def db_path():
     return str(Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).resolve())
 
 
+def autostart_allowed():
+    """자동으로 띄워도 되는 환경인가 — 끈 경우와 DB·색인 경로를 바꾼 환경(테스트·임시 실행)은 아니다."""
+    return not (os.environ.get('SB_RECALLD_AUTOSTART', '1') == '0' or os.environ.get('SB_CLAUDE_MEM_DB')
+                or os.environ.get('SB_KO_INDEX'))
+
+
 def ensure_running(port=None):
     """떠 있으면 True. 아니면 분리된 백그라운드 프로세스로 띄우고 False(이번 호출은 기다리지 않는다).
     DB·색인 경로를 환경변수로 바꾼 환경(테스트·임시 실행)에서는 자동으로 띄우지 않는다 —
     임시 DB 를 보는 서버가 공용 포트를 차지하는 사고를 막는다."""
     if is_up(port):
         return True
-    if os.environ.get('SB_RECALLD_AUTOSTART', '1') == '0' or os.environ.get('SB_CLAUDE_MEM_DB') or os.environ.get('SB_KO_INDEX'):
+    if not autostart_allowed():
         return False
     python = sys.executable
     if os.name == 'nt':   # 콘솔 창 없이
@@ -730,6 +741,8 @@ class Engine:
         params = [match]
         if project:
             tags = [project] if isinstance(project, str) else list(project)
+            # 형제 묶음(config/project_groups.json)이 있으면 같이 찾는다 — 묶음 설정이 없으면 그대로다
+            tags = list(dict.fromkeys(name for tag in tags for name in sb_filter.siblings(tag)))
             sql += ' AND project IN (%s)' % ','.join('?' * len(tags))
             params += tags
         sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
@@ -857,6 +870,9 @@ class Engine:
                     gate = not would_block
             except Exception:  # noqa: BLE001 — 판정기 오류는 기존 문턱 결과를 그대로 둔다
                 intent = None
+        if purpose == 'inject' and INJECT_RARE_MIN > 0 and rows:   # 자동 주입만 기록마다 한 번 더 거른다(기본 꺼짐)
+            hits = self._rare_hits([r[0] for r in rows], counted, {r[0]: r[3] for r in lexical})
+            rows = [r for r in rows if hits.get(r[0], 0) >= INJECT_RARE_MIN]
         lex_rank = {r[0]: n for n, r in enumerate(lexical, 1)}   # 계측: 키워드 후보 안 순위(판정은 이 순서의 첫 생존 문서)
         items = []
         for oid, score, proj, _body in rows:
@@ -895,6 +911,21 @@ class Engine:
         if not HYBRID or getattr(self, 'vectors', None) is None:
             return 'none'
         return 'on' if used else 'off'
+
+    def _rare_hits(self, ids, counted, bodies):
+        """기록마다 질문의 드문 주제 단어가 본문에 몇 개 있는가. 벡터로만 올라온 기록은 색인에서 본문을 읽는다."""
+        missing = [i for i in ids if not bodies.get(i)]
+        if missing:
+            with closing(self.ko.open_index(create=False)) as conn:
+                q = 'SELECT obs_id, body FROM ko_fts WHERE obs_id IN (%s)' % ','.join('?' * len(missing))
+                bodies = {**bodies, **{r[0]: r[1] for r in conn.execute(q, missing)}}
+        small = self.n_docs < 50   # 기록이 적으면 빈도 비율이 무의미 — 겹친 단어를 모두 드문 단어로 본다
+        rare = [t for t in counted if small or self.df.get(t, 0) / self.n_docs < RARE_DF]
+        out = {}
+        for i in ids:
+            body = set((bodies.get(i) or '').lower().split())
+            out[i] = sum(1 for t in rare if t in body)
+        return out
 
     def _hybrid(self, query, lexical, used=None, emb=None, deadline=None):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
@@ -1140,8 +1171,8 @@ def query(text, project, limit, as_json, port=None, wiki=True):
           % (project or 'ALL', g['matched'], g['coverage'] * 100, '관련 있음' if g['pass'] else '약함(표현을 바꿔 다시)'))
     # 보여주는 순서: 현재 프로젝트 먼저, 그 안에서 최신판 먼저 — 낡은 판이 맨 위에 오던 문제(2026-10-05).
     # 관련도 판정은 서버가 점수 1위로 이미 끝냈다.
-    items = sorted(d['items'], key=lambda it: (bool(project) and it.get('project') == project, it.get('date') or ''),
-                   reverse=True)
+    own = set(sb_filter.siblings(project))
+    items = sorted(d['items'], key=lambda it: (it.get('project') in own, it.get('date') or ''), reverse=True)
     for it in items:
         note = (it.get('filter') or {}).get('note')
         print('- #%d %s %s · %s%s' % (it['id'], it['date'], it['project'], it['title'][:110], ' ⚑' + note if note else ''))

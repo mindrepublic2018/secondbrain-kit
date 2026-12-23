@@ -273,9 +273,17 @@ class SearchTests(unittest.TestCase):
             self.assertTrue(json.loads(output.getvalue())["results"])
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
+                self.assertEqual(searcher.main(["apple", "--project", "alpha", "--json", "--no-vector"]), 0)
+            ids = [row["obs_id"] for row in json.loads(output.getvalue())["results"]]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
                 self.assertEqual(searcher.main(["apple", "--project", "alpha", "--no-vector"]), 0)
             self.assertIn("alpha", output.getvalue())
             self.assertIn("apple", output.getvalue())
+            self.assertTrue(ids)
+            for obs_id in ids:   # 표에도 기록 번호가 있어야 본문을 열 수 있다(sb get <ID>)
+                self.assertRegex(output.getvalue(), r"(?m)^\s*\d+\s+[\d.]+\s+#%d\s" % obs_id)
+            self.assertIn("sb get", output.getvalue())
         script = str(Path(searcher.__file__).resolve())
         help_result = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True)
         self.assertEqual(help_result.returncode, 0, help_result.stderr)

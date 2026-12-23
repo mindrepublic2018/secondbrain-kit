@@ -87,7 +87,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 증상 | 확인 | 조치 |
 |---|---|---|
 | 세션 기록이 안 쌓임(Claude) | worker 로그에 `INIT_COMPLETE` 없음, `runner-errors.log` | `~/.claude/settings.json`에 claude-mem 플러그인 활성(`enabledPlugins`), `npx claude-mem@<설치판> repair`(설치판은 `python bin/sb_claude_mem.py`의 `installed`) |
-| 세션 기록이 안 쌓임(Codex) | `codex_trust.py list`에서 키트 훅이 `trusted`인지 | 미신뢰면 `codex_trust.py trust --match "<키트 경로>"`. exec 세션은 설계상 제외(`SB_CODEX_CAPTURE_EXEC=1`로 강제) |
+| 세션 기록이 안 쌓임(Codex) | `codex_trust.py list`에서 키트 훅이 `trusted`인지 | 미신뢰면 `codex_trust.py trust --match "<키트 경로>"`. exec 세션은 기본 제외 — 기록만 켜려면 `~/.secondbrain/config/codex.json`에 `{"capture_exec": true}`, 시험용 강제는 `SB_CODEX_CAPTURE_EXEC=1` |
 | 특정 폴더만 안 쌓임 | 로그에 `Project excluded from tracking` | `~/.claude-mem/settings.json`의 `CLAUDE_MEM_EXCLUDED_PROJECTS` |
 | 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, 설치기 재실행(4단계가 bge-m3-ko 준비), `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
 | 벡터 동기화 멈춤(새 기록이 의미 검색에 안 잡힘) | doctor `chroma-mcp 기동` ❌(eval_type_backport ImportError), `sb health`의 chroma-pending·chroma-log | `./install.sh` 재실행(chroma-mcp 고정 도구 설치). 밀린 대기분은 원인을 없앤 뒤 claude-mem 워커가 다시 떠야 채워진다 |

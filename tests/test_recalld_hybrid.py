@@ -566,6 +566,39 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertEqual(e.df_max_id, 1)
 
 
+class InjectRareFilterTests(unittest.TestCase):
+    """2026-12-21 자동 주입(purpose=inject)은 기록마다 질문의 드문 단어가 본문에 INJECT_RARE_MIN 개 이상일 때만 넣는다."""
+    LEX = [(10, -9.0, 'work', '거래처 단가 계약 갱신'), (11, -5.0, 'work', '거래처 메모')]
+
+    def recall(self, purpose, vec=None, order=None, index_bodies=None):
+        e, patches = engine(self.LEX, vec, order=order, texts={10: 'a', 11: 'b', 20: 'c'})
+        e.ko.open_index.return_value.execute.return_value = list((index_bodies or {}).items())
+        patches.append(patch.object(sb_recalld, 'INJECT_RARE_MIN', 3))
+        for p in patches:
+            p.start()
+        try:
+            return e.recall('거래처 단가 계약 어떻게 됐어', '', 5, purpose=purpose)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_inject_drops_items_with_few_rare_words(self) -> None:
+        d = self.recall('inject')
+        self.assertTrue(d['gate']['pass'])
+        self.assertEqual([it['id'] for it in d['items']], [10])   # 11번은 '거래처' 하나뿐
+
+    def test_recall_purpose_keeps_all(self) -> None:
+        self.assertEqual([it['id'] for it in self.recall('recall')['items']], [10, 11])
+
+    def test_vector_only_item_judged_by_index_body(self) -> None:
+        d = self.recall('inject', vec=[(20, 0.9), (10, 0.5)], order=[20, 10, 11],
+                        index_bodies={20: '계약 단가 거래처 정리'})
+        self.assertEqual([it['id'] for it in d['items']], [20, 10])
+
+    def test_vector_only_item_without_body_dropped(self) -> None:
+        d = self.recall('inject', vec=[(20, 0.9), (10, 0.5)], order=[20, 10, 11], index_bodies={})
+        self.assertEqual([it['id'] for it in d['items']], [10])
+
 if __name__ == '__main__':
     unittest.main()
 

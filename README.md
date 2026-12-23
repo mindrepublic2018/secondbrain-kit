@@ -194,6 +194,12 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
 | `SB_RECALL_FOLLOWUP_CHARS` | `0` | 이 글자 수 미만이고 영문·숫자가 없고 이력 질문도 아닌 짧은 후속 지시("응 그렇게 수정해줘" 등)는 회수하지 않는다(`skip`=`followup`). `0`이면 끔. 한 PC 기록 재생에서 `30`이 불필요 주입을 줄이고 1순위 적중은 거의 그대로였다 — 켜기 전에 `logs/recall.jsonl`의 `skip` 분포로 확인한다 |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
+| `SB_RECALL_RESUME`, `SB_RECALL_RESUME_MAX` | `0`(꺼짐), `4` | 이어 하기 주입 켜기(`1`) / 건수. 세션 첫 프롬프트가 '남은 작업 알려줘'·'이어서 진행하자' 류면 그 프로젝트(형제 묶음 포함)의 최근 '남은 일'·결론 기록을 요지와 함께 넣는다 |
+| `SB_RECALL_MIDSESSION` | `all` | `signal`이면 세션의 두 번째 프롬프트부터는 과거를 찾는 말(저번·그때·남은 작업·경위 등)이나 이력 질문이 있을 때만 관측을 회수한다(`skip`=`midsession`). 한 PC 실측(2026-12-19)에서 세션 중간 주입 42회 중 본문을 연 것은 0회였다 — 다른 PC는 재지 않았다 |
+| `SB_RECALL_INJECT_RARE` | `0` | 자동 주입(`purpose=inject`)에서 질문의 드문 주제 단어가 본문에 이 수 이상 있는 기록만 넣는다. `0`이면 끔. 회수 서버가 읽는 값이라 바꾼 뒤 서버를 다시 띄운다. 한 PC 기록 재생(2026-12-21)에서 `3`이 주입 건수를 62% 줄이고 열린 기록 35건 중 27건을 지켰다 |
+| `SB_RECALL_SKIP_TITLE` | 없음 | 정규식. 제목이 맞는 기록은 자동 주입에서 뺀다(`sb recall`에는 그대로 나온다). 예: 주제 없는 자동 스냅샷 제목 |
+| `SB_RECALL_GET_HINT` | `0` | `1`이면 주입 머리말에 본문을 여는 명령(`sb get <ID…>`)을 적어 준다 |
+| `SB_RECALLD_WAIT` | `0` | 회수 서버가 꺼져 있거나 뜨는 중일 때 이 초만큼 기다렸다 다시 묻는다. `0`이면 한 번 묻고 바로 워커로 내려간다. 서버는 6시간 쉬면 내려가 세션 첫 프롬프트가 이 틈에 걸리기 쉽다. 직전에 기다려도 못 떴으면 10분 동안은 1.5초만 기다리고, 9초 넘게 기다린 프롬프트는 위키·요지 없이 제목만 넣는다 |
 | `SB_RECALLD_TIMEOUT` | `5` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 30초). 0 이하나 숫자가 아니면 5 |
 | `SB_RECALL_ORDER` | `date` | 회수 주입 순서. `date`는 같은 프로젝트 먼저, 그 안에서 날짜 최신순. `relevance`는 회수 서버의 관련도 순서를 지키고 같은 프로젝트만 앞으로(실험, 측정 뒤 기본값 결정) |
 | `SB_RECALL_ROOT_PROJECT` | `0` | `1`이면 하위 폴더에서 연 세션도 워크스페이스 루트(경로 별칭 → `.git`·`CLAUDE.md`·`AGENTS.md`가 있는 폴더) 이름으로 회수하고 `sb save`도 그 이름으로 저장한다(실험) |
@@ -254,7 +260,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 ## Codex 관련 참고
 
 - Codex는 해시로 신뢰한 훅만 실행한다. 설치기가 신뢰 등록까지 하지만, 훅 명령이 바뀌거나 키트 위치를 옮기면 다시 필요하다: `python installer/codex_trust.py trust --match "<키트 경로>"` (현황: `... list`)
-- `codex exec` 자동화 세션은 캡처·주입하지 않는다(판정: 세션 로그 첫 줄의 originator). 자동화도 기록하려면 `SB_CODEX_CAPTURE_EXEC=1`.
+- `codex exec` 자동화 세션은 캡처·주입하지 않는다(판정: 세션 로그 첫 줄의 originator). 자동화도 기록만 하려면 `~/.secondbrain/config/codex.json`에 `{"capture_exec": true}`(브리핑·회수 주입은 계속 안 함), 시험용으로 전부 켜려면 `SB_CODEX_CAPTURE_EXEC=1`.
 - 전역 `~/.codex/AGENTS.override.md`가 있으면 `AGENTS.md`의 규칙 블록이 무시된다.
 
 ## 제거
