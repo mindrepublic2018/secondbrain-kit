@@ -193,6 +193,23 @@ class CodexCaptureExecConfigTest(unittest.TestCase):
         self.assertFalse(relayed)
         self.assertEqual(out, b'')
 
+    def test_unclassified_session_is_recorded_but_gets_no_output_when_capture_exec_is_on(self):
+        tp = Path(self.tmp.name) / 'empty.jsonl'
+        tp.write_text('')                                   # 로그 첫 줄이 아직 없다 — 어떤 세션인지 모른다
+        payload = {'session_id': 'early1', 'transcript_path': str(tp)}
+        self.assertEqual(codex_hook.classify(payload), 'unknown')
+        self.set_cfg('{"capture_exec": true}')
+        relayed, out = self.run_main('observation', payload)
+        self.assertTrue(relayed)
+        self.assertEqual(out, b'')
+
+    def test_unclassified_session_keeps_output_when_capture_exec_is_off(self):
+        tp = Path(self.tmp.name) / 'empty.jsonl'
+        tp.write_text('')
+        relayed, out = self.run_main('observation', {'session_id': 'early2', 'transcript_path': str(tp)})
+        self.assertTrue(relayed)                            # 설정이 없으면 예전 그대로(대화형으로 간주)
+        self.assertNotEqual(out, b'')
+
     def test_interactive_session_still_gets_relayed_output(self):
         tp = Path(self.tmp.name) / 'interactive.jsonl'
         tp.write_text(json.dumps({'type': 'session_meta', 'payload': {'originator': 'codex_cli_rs'}}) + '\n')
