@@ -57,7 +57,36 @@ def fetch(ids):
     return [by_id.get(i) or {"id": i, "missing": True} for i in ids]
 
 
+def scope_allowed(ids):
+    """조회 범위(SB_ALLOWED_SCOPES)가 걸린 세션에서 읽어도 되는 ID 집합. 제한이 없으면 None(모두 허용).
+    sb recall·자동 주입과 같은 상태층 조건 필터(sb_filter)로 판정한다 — ID 를 직접 대서 범위 밖 기록을 읽지 못하게.
+    제한 여부나 필터 판정을 못 하면 빈 집합(닫힘)."""
+    try:
+        import sb_filter
+        allowed = sb_filter.allowed_scopes_env()
+        if allowed is None:
+            return None
+    except Exception:
+        return set()
+    try:
+        import sb_recalld
+        params = sb_recalld.recall_params("", None, len(ids), os.getcwd(), "recall")
+        ctx = sb_filter.Ctx(purpose="recall", scope_id=params.get("scope") or None, project=None, allowed_scopes=allowed)
+        return set(sb_filter.apply(list(ids), sb_recalld.Engine._meta(list(ids)), ctx).kept)
+    except Exception:
+        return set()
+
+
+def restrict(recs, allowed):
+    """범위 밖 기록은 본문 없이 표시만 남긴다."""
+    if allowed is None:
+        return recs
+    return [r if r.get("missing") or r["id"] in allowed else {"id": r["id"], "denied": True} for r in recs]
+
+
 def render(rec):
+    if rec.get("denied"):
+        return "#%d — 이 세션의 조회 범위 밖 기록" % rec["id"]
     if rec.get("missing"):
         return "#%d — 없는 ID(지워졌거나 다른 기기 기록)" % rec["id"]
     lines = ["#%d %s %s [%s] %s" % (rec["id"], rec["date"], rec["project"], rec["type"], rec["title"])]
@@ -87,7 +116,7 @@ def main(argv=None):
         sys.stderr.write("usage: sb get <ID> [<ID> ...] [--json]\n")
         return 2
     try:
-        recs = fetch(ids)
+        recs = restrict(fetch(ids), scope_allowed(ids))
     except sqlite3.Error as e:
         sys.stderr.write("sb get: 기록 DB 를 읽지 못했다: %s\n" % type(e).__name__)
         return 1

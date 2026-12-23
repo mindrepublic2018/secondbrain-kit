@@ -12,6 +12,7 @@ import subprocess
 import re
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -186,6 +187,35 @@ class SbGetTests(unittest.TestCase):
         self.assertIn('/admin 과 / 순환', out)
         self.assertIn('본문만 있는 기록', out)
         self.assertIn('#99', out)  # 없는 ID 는 없다고 알린다
+
+    def test_scope_restricted_session_reads_only_records_the_filter_keeps(self):
+        import sb_filter
+        import sb_recalld
+        seen = []
+
+        def fake_apply(ids, meta, ctx, *a):
+            seen.append((list(ids), ctx.allowed_scopes))
+            return types.SimpleNamespace(kept=[7])
+        with mock.patch.dict(os.environ, {'SB_ALLOWED_SCOPES': '/x/demo'}), \
+                mock.patch.object(sb_recalld, 'recall_params', lambda *a: {'scope': '/x/demo'}), \
+                mock.patch.object(sb_recalld.Engine, '_meta', staticmethod(lambda ids: {i: {'project': 'demo'} for i in ids})), \
+                mock.patch.object(sb_filter, 'apply', fake_apply):
+            code, out = self.run_get('7', '8')
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [([7, 8], ['/x/demo'])])
+        self.assertIn('/admin 과 / 순환', out)
+        self.assertNotIn('본문만 있는 기록', out)     # 범위 밖 기록의 본문·제목은 내지 않는다
+        self.assertNotIn('사용량 모니터', out)
+        self.assertIn('조회 범위 밖', out)
+
+    def test_scope_restricted_session_reads_nothing_when_filter_fails(self):
+        import sb_filter
+
+        def boom(*a, **k):
+            raise RuntimeError('filter down')
+        with mock.patch.dict(os.environ, {'SB_ALLOWED_SCOPES': '/x/demo'}), mock.patch.object(sb_filter, 'apply', boom):
+            code, out = self.run_get('7', '--json')
+        self.assertEqual(json.loads(out), [{'id': 7, 'denied': True}])
 
     def test_json_and_bad_input(self):
         code, out = self.run_get('7', '--json')
