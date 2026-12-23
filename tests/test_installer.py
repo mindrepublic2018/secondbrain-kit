@@ -157,7 +157,49 @@ class CodexCaptureExecConfigTest(unittest.TestCase):
 
     def test_context_event_is_not_a_capture_event(self):
         self.assertNotIn('context', codex_hook.CAPTURE_EVENTS)
-        self.assertEqual(set(codex_hook.CAPTURE_EVENTS) | {'context'}, set(codex_hook.EVENTS))
+        self.assertNotIn('file-context', codex_hook.CAPTURE_EVENTS)   # 파일 읽기 전 맥락도 주입이다
+        self.assertEqual(set(codex_hook.CAPTURE_EVENTS) | {'context', 'file-context'}, set(codex_hook.EVENTS))
+
+    def run_main(self, event, payload):
+        """main() 을 한 번 돌린다 — 중계 대상은 맥락을 돌려주는 가짜. (중계했는가, 표준 출력) 을 돌려준다."""
+        import io
+        import types
+        calls = []
+        relayed = json.dumps({'hookSpecificOutput': {'additionalContext': '주입될 맥락'}}).encode('utf-8')
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return types.SimpleNamespace(stdout=relayed)
+        out = io.BytesIO()
+        stdin = types.SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode('utf-8')),
+                                      read=lambda: json.dumps(payload))
+        with mock.patch.object(codex_hook.sys, 'argv', ['codex_hook.py', event]), \
+                mock.patch.object(codex_hook.sys, 'stdin', stdin), \
+                mock.patch.object(codex_hook.sys, 'stdout', types.SimpleNamespace(buffer=out, write=lambda s: out.write(s.encode('utf-8')))), \
+                mock.patch.object(codex_hook, 'plugin_root', lambda: Path(self.tmp.name)), \
+                mock.patch.object(codex_hook.subprocess, 'run', fake_run):
+            codex_hook.main()
+        return bool(calls), out.getvalue()
+
+    def test_config_captured_exec_session_relays_but_drops_output(self):
+        self.set_cfg('{"capture_exec": true}')
+        relayed, out = self.run_main('observation', self.payload)
+        self.assertTrue(relayed)        # 기록은 한다
+        self.assertEqual(out, b'')      # 돌려받은 맥락은 세션에 넣지 않는다
+
+    def test_config_captured_exec_session_skips_file_context(self):
+        self.set_cfg('{"capture_exec": true}')
+        relayed, out = self.run_main('file-context', self.payload)
+        self.assertFalse(relayed)
+        self.assertEqual(out, b'')
+
+    def test_interactive_session_still_gets_relayed_output(self):
+        tp = Path(self.tmp.name) / 'interactive.jsonl'
+        tp.write_text(json.dumps({'type': 'session_meta', 'payload': {'originator': 'codex_cli_rs'}}) + '\n')
+        self.set_cfg('{"capture_exec": true}')
+        relayed, out = self.run_main('observation', {'session_id': 'tui1', 'transcript_path': str(tp)})
+        self.assertTrue(relayed)
+        self.assertEqual(json.loads(out)['hookSpecificOutput']['additionalContext'], '주입될 맥락')
 
 
 class HookOutputEncodingTest(unittest.TestCase):

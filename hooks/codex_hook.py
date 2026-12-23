@@ -27,7 +27,8 @@ from pathlib import Path
 
 EVENTS = ('context', 'session-init', 'file-context', 'observation', 'summarize')
 CACHE = Path(tempfile.gettempdir()) / 'sb-codex-hook'
-CAPTURE_EVENTS = ('session-init', 'file-context', 'observation', 'summarize')   # 기록 이벤트('context' 는 주입)
+# 기록 이벤트. 'context'(세션 브리핑)와 'file-context'(파일 읽기 전 맥락)는 주입이라 자동화 세션에는 돌리지 않는다.
+CAPTURE_EVENTS = ('session-init', 'observation', 'summarize')
 
 
 def _config_path() -> Path:
@@ -111,7 +112,8 @@ def main() -> None:
         payload = json.loads(raw.decode('utf-8') or '{}')
     except ValueError:
         payload = {}
-    if is_automation(payload, capture=event in CAPTURE_EVENTS):
+    capture = event in CAPTURE_EVENTS
+    if is_automation(payload, capture=capture):
         if event == 'context':  # Codex 는 SessionStart 에 빈 additionalContext 를 기대한다
             sys.stdout.write(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart',
                                                                 'additionalContext': ''}}))
@@ -125,7 +127,10 @@ def main() -> None:
                               str(root / 'scripts' / 'worker-service.cjs'), 'hook', 'codex', event],
                              input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                              timeout=110)
-        sys.stdout.buffer.write(res.stdout)
+        # 설정(capture_exec)으로만 받아들인 자동화 세션은 기록만 한다 — 중계 대상이 돌려준 출력(주입될 수 있는 맥락)은 버린다.
+        record_only = capture and os.environ.get('SB_CODEX_CAPTURE_EXEC') != '1' and is_automation(payload)
+        if not record_only:
+            sys.stdout.buffer.write(res.stdout)
     except (OSError, subprocess.SubprocessError):
         pass
 
