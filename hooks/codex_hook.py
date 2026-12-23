@@ -52,25 +52,30 @@ def is_automation(payload: dict, capture: bool = False) -> bool:
         return False
     if os.environ.get('CLAUDE_MEM_INTERNAL') == '1' or os.environ.get('SB_CODEX_SKIP') == '1':
         return True
+    return classify(payload) == 'automation'
+
+
+def classify(payload: dict) -> str:
+    """세션 로그로 본 세션 종류 — 'automation'(codex exec) | 'interactive' | 'unknown'(로그가 아직 없거나 첫 줄이 덜 쓰였다).
+    확정된 판정만 session_id 별로 캐시한다. 세션 로그 경로가 아예 없는 실행은 자동화로 본다(캐시하지 않음)."""
     sid = re.sub(r'[^\w-]', '_', str(payload.get('session_id') or ''))
     cached = CACHE / (sid + '.json') if sid else None
     if cached and cached.exists():
         try:
-            return bool(json.loads(cached.read_text(encoding='utf-8'))['automation'])
+            return 'automation' if json.loads(cached.read_text(encoding='utf-8'))['automation'] else 'interactive'
         except (OSError, ValueError, KeyError):
             pass
     tp = payload.get('transcript_path')
     if not tp:
-        return True  # 세션 로그가 없는 실행은 자동화로 본다(캐시하지 않음)
+        return 'automation'
     try:
         with open(tp, encoding='utf-8') as fh:
             first = json.loads(fh.readline() or '{}')
         originator = str((first.get('payload') or {}).get('originator') or '')
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         originator = ''
     if not originator:
-        # 로그가 아직 없거나 첫 줄이 덜 쓰였다 — 대화형으로 간주하되 캐시하지 않고 다음 이벤트에서 다시 판정
-        return False
+        return 'unknown'   # is_automation 은 대화형으로 간주한다 — 캐시하지 않고 다음 이벤트에서 다시 판정
     automation = originator == 'codex_exec'
     if cached:
         try:
@@ -78,7 +83,7 @@ def is_automation(payload: dict, capture: bool = False) -> bool:
             cached.write_text(json.dumps({'automation': automation}), encoding='utf-8')
         except OSError:
             pass
-    return automation
+    return 'automation' if automation else 'interactive'
 
 
 def _ver(p: Path):
@@ -127,8 +132,10 @@ def main() -> None:
                               str(root / 'scripts' / 'worker-service.cjs'), 'hook', 'codex', event],
                              input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                              timeout=110)
-        # 설정(capture_exec)으로만 받아들인 자동화 세션은 기록만 한다 — 중계 대상이 돌려준 출력(주입될 수 있는 맥락)은 버린다.
-        record_only = capture and os.environ.get('SB_CODEX_CAPTURE_EXEC') != '1' and is_automation(payload)
+        # 설정(capture_exec)으로 자동화 세션 기록을 켠 PC 에서는, 기록 이벤트의 중계 출력(주입될 수 있는 맥락)을
+        # 대화형으로 확인된 세션에만 돌려준다. 자동화 세션과 아직 판정하지 못한 세션(로그 첫 줄이 덜 쓰임)은 기록만 한다.
+        record_only = (capture and os.environ.get('SB_CODEX_CAPTURE_EXEC') != '1' and capture_exec_configured()
+                       and classify(payload) != 'interactive')
         if not record_only:
             sys.stdout.buffer.write(res.stdout)
     except (OSError, subprocess.SubprocessError):
